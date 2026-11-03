@@ -44,9 +44,9 @@ ROLL_PITCH_LIMIT = 0.6
 DT_MIN, DT_MAX = 0.01, 0.03
 
 # ==========================================
-# 2. VLA 泛化巡檢參數
+# 2. VLA 泛化巡檢參數與安全限制
 # ==========================================
-TARGET_Z = 1.3                 
+TARGET_Z = 1.4                 # 基準巡檢高度設為 1.4m
 HOVER_BEFORE_TRAJ = 3.0        
 TRANSITION_SPEED = 0.4         
 SEARCH_YAW_RATE = 0.15         
@@ -57,14 +57,15 @@ K_VLA_FORWARD = 0.05
 K_VLA_ALTITUDE = 0.001         
 K_VLA_YAW = 0.001          
 
-# [新增] 安全防護網限制參數
+# 控制模式切換：True 為直接使用 VLA 輸出的期望位置 XYZ；False 為使用視覺像素誤差閉環映射
+USE_VLA_DIRECT_POSE = False    
+
+# 安全防護網限制參數
 MAX_SAFE_AREA = 0.60           # 視覺防撞閾值 (樹木佔畫面 60% 即視為過近)
 EMERGENCY_BACKWARD_ERR = -2.0  # 緊急後退的強勢機身 X 軸誤差 (公尺)
 MIN_Z_LIMIT = 1.0              # 高度包絡線：最低飛行高度限制
 MAX_Z_LIMIT = 1.8              # 高度包絡線：最高飛行高度限制   
-
- # [新增] VLA 看門狗與超時設定
-VLA_TIMEOUT_LIMIT = 1.0        # 推論資料超時極限 (秒) - 若超過 1 秒未收到新推論，視為斷線或卡死
+VLA_TIMEOUT_LIMIT = 1.0        # 推論資料超時極限 (秒)
 
 # ==========================================
 # 3. 新區間二型分段多項式模糊網路控制器 (ETM)
@@ -120,7 +121,7 @@ class Fuzzy_ETM_Core:
         if abs(e_ctrl[0]) < POS_DEADZONE_XY: e_ctrl[0] = 0.0
         if abs(e_ctrl[1]) < VEL_DEADZONE_XY: e_ctrl[1] = 0.0
         
-        # 依據追蹤誤差計算區間二型模糊歸屬函數 (Membership Function) 權重 w2
+        # 依據追蹤誤差計算區間二型模糊歸屬函數權重 w2
         w2 = float(np.clip(abs(float(e_trk[0])) / POS_ERR_MAX, 0.0, 1.0))
         F_fuzzy = (1.0 - w2) * self.F1 + w2 * self.F2
         
@@ -140,7 +141,6 @@ def main():
     if not PI_IP:
         PI_IP = "127.0.0.1"
 
-    # UDP 埠口配置
     UDP_LISTEN_PORT = 5006  # 接收飛控物理狀態
     UDP_SEND_PORT = 5005    # 發送控制指令給飛控
     VLA_LISTEN_PORT = 5007  # 接收 VLA 視覺網路回饋
@@ -151,7 +151,6 @@ def main():
     
     sock_send = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     
-    # 建立非阻塞的 VLA 專用接收 Socket
     sock_vla = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock_vla.bind(("0.0.0.0", VLA_LISTEN_PORT))
     sock_vla.setblocking(False)
@@ -170,25 +169,21 @@ def main():
     transition_start_time = 0.0
     tree_count = 0
     vla_data = None
+    last_vla_recv_time = time.time()
 
-    print("\n[Ground Controller] 已啟用【無雲台跨網段 VLA 泛化追蹤】模式！")
+    print("\n[Ground Controller] 已啟用【無雲台跨網段 VLA 泛化追蹤 + 指標記錄】模式！")
     print(f"[Ground Controller] 監聽物理狀態: Port {UDP_LISTEN_PORT} | 監聽視覺回饋: Port {VLA_LISTEN_PORT}")
 
     start_time = prev_time = None
     last_print_time = last_send_time = 0.0
-    
-    vla_data = None
-    last_vla_recv_time = time.time()  # [新增] 紀錄最後一次成功接收 VLA 資料的本地時間
 
     try:
         while True:
-            # 1. 快速排空 VLA 佇列，獲取最新推論結果 (非阻塞讀取)
+            # 1. 快速排空 VLA 佇列，獲取最新推論結果與指標
             while True:
                 try:
-                    data_vla, _ = sock_vla.recvfrom(1024)
+                    data_vla, _ = sock_vla.recvfrom(2048)
                     vla_data = json.loads(data_vla.decode('utf-8'))
-                    
-                    # 👉 這裡加入第 2 點：成功收到新資料，刷新看門狗時間
                     last_vla_recv_time = time.time()
                 except BlockingIOError:
                     break 
@@ -210,7 +205,7 @@ def main():
                     target_yaw = yaw
                     start_time = prev_time = curr_time
                     home_initialized = True
-                    print(f"✅ Home 鎖定: X={home_x:.2f}, Y={home_y:.2f}。準備爬升...")
+                    print(f"✅ Home 鎖定: X={home_x:.2f}, Y={home_y:.2f}。準備爬升至 {TARGET_Z}m...")
 
                 dt = min(max(curr_time - prev_time, DT_MIN), DT_MAX)
                 prev_time = curr_time
@@ -221,7 +216,15 @@ def main():
                 err_b_vx = vx * math.cos(yaw) + vy * math.sin(yaw)  
                 err_b_vy = -vx * math.sin(yaw) + vy * math.cos(yaw) 
                 
-                vla_state = vla_data.get("semantic_state", "SEARCH") if vla_data else "SEARCH"
+                # 讀取 VLA 輸出的「下一步任務動作」與「目標樹木 ID」
+                vla_state = vla_data.get("next_task_action", vla_data.get("semantic_state", "SEARCH")) if vla_data else "SEARCH"
+                target_tree_id = vla_data.get("target_tree_id", tree_count) if vla_data else tree_count
+                
+                # 讀取 VLA 效能評估指標
+                metrics = vla_data.get("metrics", {}) if vla_data else {}
+                vla_fps = metrics.get("avg_fps", 0.0)
+                vla_lat = metrics.get("avg_latency_ms", 0.0)
+                vla_jit = metrics.get("jitter_px", 0.0)
 
                 # --------------------------------------------------
                 # 狀態機與 VLA 控制映射
@@ -241,42 +244,50 @@ def main():
                     if vla_state == "TRACKING":
                         flight_state = "VLA_TRACKING"
                         tree_count += 1
-                        print(f"\n🎯 [VLA] 鎖定第 {tree_count} 棵樹！進入閉環動態追蹤。")
+                        print(f"\n🎯 [VLA] 鎖定目標樹木 ID: {target_tree_id}！進入閉環動態追蹤。")
 
                 elif flight_state == "VLA_TRACKING":
                     mode = "VLA_Track"
                     if vla_data:
-                        pixel_x = vla_data.get("pixel_err_x", 0.0)
-                        pixel_y = vla_data.get("pixel_err_y", 0.0)
-                        area_e = vla_data.get("area_err", 0.0)
                         raw_area = vla_data.get("raw_area_ratio", 0.0)
 
-                        # 正常追蹤計算 (偏航角與側向平移)
-                        target_yaw = yaw - K_VLA_YAW * pixel_x
-                        err_b_y = K_VLA_LATERAL * pixel_x
-                        
-                        # [修改] 高度動態微調與硬性包絡線限幅
-                        raw_target_z = TARGET_Z - K_VLA_ALTITUDE * pixel_y
-                        target_z = float(np.clip(raw_target_z, MIN_Z_LIMIT, MAX_Z_LIMIT))
+                        if USE_VLA_DIRECT_POSE and ("target_x" in vla_data):
+                            # 模式 A：直接使用 VLA 輸出的「期望位置 XYZ」與「期望偏航角」
+                            tgt_x = vla_data.get("target_x", x)
+                            tgt_y = vla_data.get("target_y", y)
+                            tgt_z = vla_data.get("target_z", TARGET_Z)
+                            target_yaw = vla_data.get("target_yaw", yaw)
+                            target_z = float(np.clip(tgt_z, MIN_Z_LIMIT, MAX_Z_LIMIT))
+                            
+                            err_w_x, err_w_y = x - tgt_x, y - tgt_y
+                            err_b_x = err_w_x * math.cos(yaw) + err_w_y * math.sin(yaw)
+                            err_b_y = -err_w_x * math.sin(yaw) + err_w_y * math.cos(yaw)
+                        else:
+                            # 模式 B：使用 2D 視覺誤差映射 (預設安全模式)
+                            pixel_x = vla_data.get("pixel_err_x", 0.0)
+                            pixel_y = vla_data.get("pixel_err_y", 0.0)
+                            area_e = vla_data.get("area_err", 0.0)
 
-                        # [新增] 視覺防撞緊急後退機制
+                            target_yaw = yaw - K_VLA_YAW * pixel_x
+                            err_b_y = K_VLA_LATERAL * pixel_x
+                            raw_target_z = TARGET_Z - K_VLA_ALTITUDE * pixel_y
+                            target_z = float(np.clip(raw_target_z, MIN_Z_LIMIT, MAX_Z_LIMIT))
+                            err_b_x = K_VLA_FORWARD * area_e
+
+                        # 視覺防撞緊急後退機制 (最高優先權覆寫)
                         if raw_area > MAX_SAFE_AREA:
                             print(f"⚠️ [防撞警告] 畫面佔比 {raw_area*100:.1f}% 達危險距離！觸發緊急後退。")
-                            # 強制覆寫 X 軸誤差，透過模糊控制器轉化為強烈的後退 Pitch
                             err_b_x = EMERGENCY_BACKWARD_ERR 
-                        else:
-                            # 正常距離保持 (依據 area_e 前進或後退)
-                            err_b_x = K_VLA_FORWARD * area_e
 
                     if vla_state == "TRANSITION":
                         flight_state = "VLA_TRANSITION"
                         transition_start_time = curr_time
-                        print(f"\n🔄 [VLA] 樹木巡檢完成，開始橫向平移尋找下一目標...")
+                        print(f"\n🔄 [VLA] 樹木 ID:{target_tree_id} 巡檢完成，啟動 IOR 遮罩並橫向平移尋找下一目標...")
                     
                     elif vla_state == "DONE":
                         flight_state = "RETURN_HOME"
                         transition_start_time = curr_time
-                        print("\n🏁 [VLA] 收到 Done Token，全陣列樹木巡檢完成，啟動返航！")
+                        print("\n🏁 [VLA] 收到 Done 動作指令，全陣列樹木巡檢完成，啟動返航！")
 
                 elif flight_state == "VLA_TRANSITION":
                     mode = "VLA_Trans"
@@ -286,7 +297,7 @@ def main():
                     if vla_state == "TRACKING" and (curr_time - transition_start_time > 2.0):
                         flight_state = "VLA_TRACKING"
                         tree_count += 1
-                        print(f"\n🎯 [VLA] 捕獲新特徵，鎖定第 {tree_count} 棵樹！")
+                        print(f"\n🎯 [VLA] 捕獲新特徵，鎖定目標樹木 ID: {target_tree_id}！")
                     elif vla_state == "DONE":
                         flight_state = "RETURN_HOME"
                         transition_start_time = curr_time
@@ -310,7 +321,7 @@ def main():
                     t_land = curr_time - transition_start_time
                     target_z = max(0.0, TARGET_Z - LANDING_SPEED * t_land)
                     
-                # 👉 這裡加入第 3 點：看門狗安全覆寫 (Watchdog Failsafe Override)
+                # 看門狗安全覆寫 (Watchdog Failsafe Override)
                 if flight_state in ["VLA_TRACKING", "VLA_TRANSITION", "VLA_SEARCH"]:
                     if (curr_time - last_vla_recv_time) > VLA_TIMEOUT_LIMIT:
                         print(f"🚨 [安全警告] VLA 推論超時 (> {VLA_TIMEOUT_LIMIT}s)！強制介入，維持原地懸停。")
@@ -336,13 +347,19 @@ def main():
                     sock_send.sendto(struct.pack("<4fd", target_roll, target_pitch, target_yaw, thrust_cmd, curr_time), (PI_IP, UDP_SEND_PORT))
                     last_send_time = curr_time
 
-                log_data.append([elapsed, x, y, z, err_b_x, err_b_y, target_z, is_triggered, flight_state])
+                # 紀錄完整飛行與 VLA 效能指標至 CSV
+                log_data.append([
+                    elapsed, x, y, z, err_b_x, err_b_y, target_z, 
+                    is_triggered, flight_state, target_tree_id, 
+                    vla_fps, vla_lat, vla_jit
+                ])
 
                 if curr_time - last_print_time >= 0.2:
                     last_print_time = curr_time
                     trig_str = "TX" if is_triggered else "--"
-                    print(f"[{mode:12}] T:{elapsed:5.1f}s | XYZ({x:+4.1f},{y:+4.1f},{z:+4.1f}) | "
-                          f"CMD R/P/Y({math.degrees(target_roll):+3.0f}°,{math.degrees(target_pitch):+3.0f}°,{math.degrees(target_yaw):+3.0f}°) | {trig_str}")
+                    print(f"[{mode:11}] T:{elapsed:5.1f}s | ID:{target_tree_id} | XYZ({x:+4.1f},{y:+4.1f},{z:+4.1f}) | "
+                          f"R/P/Y({math.degrees(target_roll):+3.0f}°,{math.degrees(target_pitch):+3.0f}°,{math.degrees(target_yaw):+3.0f}°) | "
+                          f"FPS:{vla_fps:4.1f} Lat:{vla_lat:4.0f}ms | {trig_str}")
 
                 if flight_state == "LAND" and target_z <= 0.0 and z < 0.25:
                     print("\n[Ground Controller] 已降落，馬達全數鎖定！")
@@ -362,7 +379,11 @@ def main():
             fname = f"vla_udp_generalization_log_{time.strftime('%Y%m%d_%H%M%S')}.csv"
             with open(fname, 'w', newline='') as f:
                 writer = csv.writer(f)
-                writer.writerow(['Time', 'X', 'Y', 'Z', 'Err_B_X', 'Err_B_Y', 'Tgt_Z', 'Triggered', 'State'])
+                writer.writerow([
+                    'Time', 'X', 'Y', 'Z', 'Err_B_X', 'Err_B_Y', 'Tgt_Z', 
+                    'Triggered', 'State', 'Target_Tree_ID', 
+                    'VLA_FPS', 'VLA_Latency_ms', 'VLA_Jitter_px'
+                ])
                 writer.writerows(log_data)
             print(f"[Ground Controller] 紀錄已存至 {fname}")
 

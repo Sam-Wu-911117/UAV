@@ -28,16 +28,16 @@ from tf_transformations import euler_from_quaternion, quaternion_from_euler
 # =========================
 # UDP 設定
 # =========================
-WINDOWS_IP = "127.0.0.1"
-#localhost 127.0.0.1
-UDP_SEND_PORT = 5006   # Ubuntu -> Windows (state)
-UDP_RECV_PORT = 5005   # Windows -> Ubuntu (cmd)
+WINDOWS_IP = "127.0.0.1"    # 實機或跨機測試時請改為 Windows 地面站 IP
+UDP_SEND_PORT = 5006        # Ubuntu -> Windows (state)
+UDP_RECV_PORT = 5005        # Windows -> Ubuntu (cmd)
+VLA_LOCAL_PORT = 5008       # [新增] Ubuntu Bridge -> Ubuntu VLA (本機零延遲即時位置回饋)
 
 # =========================
 # 網路模擬設定 (Network Simulation)
 # =========================
 SIM_PACKET_LOSS_RATE = 0.00  # 掉包率 (0.3 代表 30%)
-SIM_NETWORK_DELAY = 0.00    # 延遲時間 (秒)
+SIM_NETWORK_DELAY = 0.00     # 延遲時間 (秒)
 
 # =========================
 # Offboard 參數
@@ -73,6 +73,9 @@ class PX4DDS_UDP_Offboard_Attitude(Node):
         self.sock.bind(("0.0.0.0", UDP_RECV_PORT))
         self.sock.setblocking(False)
         self.windows_addr = (WINDOWS_IP, UDP_SEND_PORT)
+        
+        # [新增] 本機 VLA 狀態接收位址 (永遠走本機迴路 127.0.0.1，不經過外部網路模擬延遲)
+        self.vla_local_addr = ("127.0.0.1", VLA_LOCAL_PORT)
 
         # ---------- 網路模擬佇列 ----------
         self.delayed_send_queue = deque()
@@ -94,9 +97,8 @@ class PX4DDS_UDP_Offboard_Attitude(Node):
         self.cmd_thrust = 0.0
         self.last_cmd_time = 0.0
         self.have_cmd = False
-        self.echo_time = 0.0  # [新增] 用來儲存 Windows 傳過來的時間戳記
+        self.echo_time = 0.0  # 儲存 Windows 傳過來的時間戳記
         
-                
         # ---------- Offboard ----------
         self.start_time = time.time()
         self.sent_offboard_cmd = False
@@ -143,10 +145,9 @@ class PX4DDS_UDP_Offboard_Attitude(Node):
         self.create_timer(1.0 / CMD_RATE_HZ, self.receive_cmd_from_windows)
         self.create_timer(0.02, self.send_state_to_windows)
 
-        self.get_logger().info("[Bridge PX4DDS Offboard Attitude] Started with Network Simulation.")
+        self.get_logger().info("[Bridge PX4DDS Offboard Attitude] Started with VLA Local Telemetry.")
         self.get_logger().info(f"Loss Rate: {SIM_PACKET_LOSS_RATE*100}%, Delay: {SIM_NETWORK_DELAY*1000} ms")
-        self.get_logger().info(f"Windows IP: {WINDOWS_IP}")
-        self.get_logger().info(f"UDP listen(cmd): {UDP_RECV_PORT}, UDP send(state): {UDP_SEND_PORT}")
+        self.get_logger().info(f"Windows IP: {WINDOWS_IP}:{UDP_SEND_PORT} | VLA Local Port: {VLA_LOCAL_PORT}")
 
     # =========================
     # PX4 DDS callbacks
@@ -176,13 +177,20 @@ class PX4DDS_UDP_Offboard_Attitude(Node):
             pass
 
     # =========================
-    # UDP: state -> Windows (加入延遲與掉包)
+    # UDP: state -> Windows & Local VLA
     # =========================
     def send_state_to_windows(self):
         if self.have_lpos and self.have_att:
+            # 1. [新增] 零延遲直接傳送目前位置 (X, Y, Z, Yaw) 給本機的 VLA 推論程式
+            try:
+                vla_pkt = struct.pack("<4f", self.x, self.y, self.z, self.yaw_enu)
+                self.sock.sendto(vla_pkt, self.vla_local_addr)
+            except Exception:
+                pass
+
+            # 2. 傳送給 Windows 地面站 (包含網路模擬延遲與掉包)
             if random.random() >= SIM_PACKET_LOSS_RATE:
                 try:
-                    # [修改] 直接打包 echo_time 回傳給 Windows
                     pkt = struct.pack(
                         "<7fd",
                         self.x, self.y, self.z,
@@ -230,9 +238,7 @@ class PX4DDS_UDP_Offboard_Attitude(Node):
                 if len(data) == 16:
                     r, p, y, t = struct.unpack("<4f", data)
                 elif len(data) == 24:
-                    # [修改] 將收到的 Windows 時間戳記存入 self.echo_time
                     r, p, y, t, self.echo_time = struct.unpack("<4f d", data)
-               
                 else:
                     continue
 
@@ -248,7 +254,7 @@ class PX4DDS_UDP_Offboard_Attitude(Node):
                 self.last_cmd_time = time.time() 
                 self.have_cmd = True
 
-            except Exception as e:
+            except Exception:
                 pass
 
     # =========================
@@ -256,7 +262,6 @@ class PX4DDS_UDP_Offboard_Attitude(Node):
     # =========================
     def offboard_loop(self):
         now = time.time()
-
         self.publish_offboard_control_mode()
 
         cmd_ok = self.have_cmd and ((now - self.last_cmd_time) <= HEARTBEAT_TIMEOUT_S)
@@ -273,7 +278,6 @@ class PX4DDS_UDP_Offboard_Attitude(Node):
             thrust = FAILSAFE_THRUST
 
         self.publish_attitude_setpoint(roll, pitch, yaw, thrust)
-        
 
         if (now - self._last_dbg) >= DBG_PERIOD_S:
             self._last_dbg = now
