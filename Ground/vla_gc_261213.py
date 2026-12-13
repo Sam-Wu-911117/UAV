@@ -16,7 +16,7 @@ OMEGA_ALT = np.array([[11.2683, 16.5707], [16.5707, 25.0074]], dtype=float)
 F1_ALT = np.array([-8.1979, -12.7244], dtype=float)
 SIGMA_ALT = 0.00
 AR_ALT = np.array([[0.0, 1.0], [-4.0, -4.0]], dtype=float)
-HOVER_THRUST = 0.65
+HOVER_THRUST = 0.52
 THRUST_SCALE = 0.045
 THR_MIN, THR_MAX = 0.10, 0.90
 
@@ -34,7 +34,7 @@ POS_DEADZONE_XY = 0.001
 VEL_DEADZONE_XY = 0.01
 SOFT_ERR_XY = 0.01
 ALPHA_MIN = 0.15
-ROLL_PITCH_LIMIT = 0.6
+ROLL_PITCH_LIMIT = 0.35
 DT_MIN, DT_MAX = 0.01, 0.03
 
 # ==========================================

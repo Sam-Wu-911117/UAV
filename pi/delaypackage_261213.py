@@ -315,13 +315,14 @@ class PX4DDS_UDP_Offboard_Attitude(Node):
         self.pub_offboard_mode.publish(msg)
 
     def publish_attitude_setpoint(self, roll: float, pitch: float, yaw: float, thrust01: float):
-        msg = VehicleAttitudeSetpoint()
-        msg.timestamp = int(time.time() * 1e6)
-        qx, qy, qz, qw = quaternion_from_euler(roll, pitch, yaw)
-        msg.q_d = [float(qw), float(qx), float(qy), float(qz)]
-        thr = float(max(min(thrust01, THR_MAX), THR_MIN))
-        msg.thrust_body = [0.0, 0.0, -thr]
-        self.pub_att_sp.publish(msg)
+      msg = VehicleAttitudeSetpoint()
+      msg.timestamp = int(time.time() * 1e6)
+      yaw_ned = wrap_pi((math.pi / 2.0) - yaw)
+      qx, qy, qz, qw = quaternion_from_euler(roll, pitch, yaw_ned)
+      msg.q_d = [float(qw), float(qx), float(qy), float(qz)]
+      thr = float(max(min(thrust01, THR_MAX), THR_MIN))
+      msg.thrust_body = [0.0, 0.0, -thr]
+      self.pub_att_sp.publish(msg)
 
     def send_arm_command(self):
         self.send_vehicle_command(command=VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM, param1=1.0)
