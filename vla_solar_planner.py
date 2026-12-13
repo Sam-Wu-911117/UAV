@@ -421,15 +421,21 @@ if __name__ == "__main__":
         mid_uv = ((r["start_uv"] + r["end_uv"]) / 2).astype(int)
         cv2.putText(vis, f"R{idx+1}", tuple(mid_uv), cv2.FONT_HERSHEY_SIMPLEX, font_s, (255, 255, 255), text_w)
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 6))
-    ax1.imshow(mask, cmap="gray")
-    ax1.set_title("Stage 2: 太陽能板遮罩")
-    ax1.axis("off")
+    # 僅輸出純淨航點圖供後續 UI 介面展示（無外圍白邊、無中文字型警告、無視窗阻塞）
+    UI_WAYPOINT_IMG = "vla_waypoint_result.png"
+    cv2.imwrite(UI_WAYPOINT_IMG, vis)
+    print(f"[Stage 3] 已輸出純淨航點圖至 {UI_WAYPOINT_IMG}")
 
-    ax2.imshow(cv2.cvtColor(vis, cv2.COLOR_BGR2RGB))
-    ax2.set_title(f"Stage 3: VLA 類牛耕法軌跡（指令起點: {mission_config.get('inspection_start')}）")
-    ax2.axis("off")
-
-    plt.tight_layout()
-    plt.savefig("vla_e2e_result.png", dpi=200)
-    plt.show()
+    # --- 以下為舊版並排繪圖（含 Stage 2 黑白遮罩圖），已註解停用 ---
+    # fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 6))
+    # ax1.imshow(mask, cmap="gray")
+    # ax1.set_title("Stage 2: Solar Panel Mask")
+    # ax1.axis("off")
+    #
+    # ax2.imshow(cv2.cvtColor(vis, cv2.COLOR_BGR2RGB))
+    # ax2.set_title(f"Stage 3: VLA Boustrophedon Path (Start: {mission_config.get('inspection_start', 'upper_left')})")
+    # ax2.axis("off")
+    #
+    # plt.tight_layout()
+    # plt.savefig("vla_e2e_result.png", dpi=200)
+    # plt.show()
