@@ -318,7 +318,7 @@ def main():
                 last_cmd_roll, last_cmd_pitch = target_roll, target_pitch
 
                 is_triggered = int(trig_x or trig_y or trig_z)
-                if is_triggered or (curr_time - last_send_time > 0.4):
+                if is_triggered or (curr_time - last_send_time > 0.1):
                     sock_send.sendto(
                         struct.pack("<4fd", target_roll, target_pitch, target_yaw, thrust_cmd, curr_time),
                         (PI_IP, UDP_SEND_PORT)

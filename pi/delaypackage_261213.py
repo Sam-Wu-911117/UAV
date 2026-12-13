@@ -287,20 +287,20 @@ class PX4DDS_UDP_Offboard_Attitude(Node):
                 f"cmd_ok={cmd_ok}"
             )
 
-        if cmd_ok and (now - self.start_time) >= PRESETPOINT_SECONDS:
-            if (now - self.last_offboard_try) >= 1.0:
-                self.send_set_mode_offboard()
-                self.last_offboard_try = now
-                if not self.sent_offboard_cmd:
-                    self.sent_offboard_cmd = True
-                    self.get_logger().info("Sent OFFBOARD mode command.")
+        if cmd_ok and self.z < 0.3 and self.cmd_thrust > 0.2 and (now - self.start_time) >= PRESETPOINT_SECONDS:
+          if (now - self.last_offboard_try) >= 1.0:
+              self.send_set_mode_offboard()
+              self.last_offboard_try = now
+              if not self.sent_offboard_cmd:
+                  self.sent_offboard_cmd = True
+                  self.get_logger().info("Sent OFFBOARD mode command.")
 
-            if self.z < 0.3 and (now - self.last_arm_try) >= 1.0:
-                self.send_arm_command()
-                self.last_arm_try = now
-                if not self.sent_arm_cmd:
-                    self.sent_arm_cmd = True
-                    self.get_logger().info("Sent ARM command.")
+          if (now - self.last_arm_try) >= 1.0:
+              self.send_arm_command()
+              self.last_arm_try = now
+              if not self.sent_arm_cmd:
+                  self.sent_arm_cmd = True
+                  self.get_logger().info("Sent ARM command.")
 
     def publish_offboard_control_mode(self):
         msg = OffboardControlMode()
