@@ -1,0 +1,10 @@
+{
+  "target": "solar_panel_array",
+  "pattern": "boustrophedon",
+  "inspection_start": "upper_left",
+  "inspection_end": "lower_right",
+  "avoid_zones": [
+    "buildings"
+  ],
+  "row_orientation": "diagonal"
+}
