@@ -14,6 +14,11 @@ from transformers import (
 )
 import ast
 
+import socket
+
+GCS_IP = "127.0.0.1"    # 本機 WSL 模擬用 127.0.0.1；實機測試改為 Windows 地面站 IP
+GCS_WP_PORT = 5007      # 機載端 VLA -> Windows 地面站（航點傳輸專用埠）
+
 # 解決 Matplotlib 中文標題顯示問題
 plt.rcParams['font.sans-serif'] = ['Microsoft JhengHei', 'SimHei', 'Arial']
 plt.rcParams['axes.unicode_minus'] = False
@@ -359,7 +364,17 @@ def run_stage3_boustrophedon(rows_info, config):
 
     wp_array = np.array(waypoints_m)
     np.savetxt("pv_boustrophedon_waypoints.csv", wp_array, delimiter=",", header="X_m,Y_m,Z_m", comments="")
+    
     print(f"[Stage 3] 依起點 '{start_corner}' 生成 {len(wp_array)} 個貼邊航點，已儲存至 pv_boustrophedon_waypoints.csv")
+    # 透過 UDP Port 5007 將航點清單傳送至 Windows 地面控制器
+    wp_payload = json.dumps({"waypoints": wp_array.tolist()}).encode("utf-8")
+    sock_wp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    for _ in range(3):  # 連續發送 3 次確保 UDP 接收無誤
+        sock_wp.sendto(wp_payload, (GCS_IP, GCS_WP_PORT))
+        time.sleep(0.05)
+    sock_wp.close()
+    print(f"[Stage 3] 已將 {len(wp_array)} 個航點透過 UDP 傳送至地面站 {GCS_IP}:{GCS_WP_PORT}")
+    
     return waypoints_uv, wp_array, segment_types
 
 # ==========================================

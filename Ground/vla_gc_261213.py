@@ -6,15 +6,12 @@ import struct
 import time
 import math
 import csv
+import json
 import numpy as np
-import os
 
 # ==========================================
 # 1. 區間二型控制參數設定
 # ==========================================
-UAV_MASS = 3.5
-HOVER_FORCE = UAV_MASS * 9.81
-
 OMEGA_ALT = np.array([[11.2683, 16.5707], [16.5707, 25.0074]], dtype=float)
 F1_ALT = np.array([-8.1979, -12.7244], dtype=float)
 SIGMA_ALT = 0.00
@@ -26,7 +23,6 @@ THR_MIN, THR_MAX = 0.10, 0.90
 OMEGA_POS = np.array([[282.0784, 501.9677], [501.9677, 893.5577]], dtype=float)
 F1_POS = np.array([-2.4604, -4.4041], dtype=float)
 F2_POS = np.array([-2.9273, -5.2102], dtype=float)
-AR_POS = np.array([[0.0, 1.0], [-4.0, -4.0]], dtype=float)
 
 SIGMA_POS = 0.00
 POS_ERR_MAX = 1.0
@@ -38,15 +34,15 @@ POS_DEADZONE_XY = 0.001
 VEL_DEADZONE_XY = 0.01
 SOFT_ERR_XY = 0.01
 ALPHA_MIN = 0.15
-FF_ACCEL_GAIN = 0.1
 ROLL_PITCH_LIMIT = 0.6
 DT_MIN, DT_MAX = 0.01, 0.03
 
 # ==========================================
-# 2. Waypoints 巡檢任務參數設定（改由 VLA CSV 載入）
+# 2. Waypoints 巡檢任務與 UDP 參數設定
 # ==========================================
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VLA_CSV_PATH = os.path.normpath(os.path.join(BASE_DIR, "..", "pv_boustrophedon_waypoints.csv"))
+UDP_WP_LISTEN_PORT = 5007      # 接收機載端 VLA 傳來的航點
+UDP_LISTEN_PORT = 5006         # 接收飛控物理狀態
+UDP_SEND_PORT = 5005           # 發送控制指令給飛控
 
 HOME_X_IN_IMG = 0.0            # 無人機起飛點在空拍圖中的 X 公尺座標
 HOME_Y_IN_IMG = 0.0            # 無人機起飛點在空拍圖中的 Y 公尺座標
@@ -60,28 +56,36 @@ LANDING_SPEED = 0.5            # 降落速度 (m/s)
 MAX_ALT_LIMIT = 20.0           # 安全高度上限 (m)
 
 
-def load_vla_csv_waypoints(csv_path, home_x_in_img=0.0, home_y_in_img=0.0, takeoff_alt=7.0):
-    """直接讀取 vla_solar_planner.py 輸出的本地 ENU 公尺航點 CSV"""
-    waypoints = []
-    with open(csv_path, "r", encoding="utf-8") as f:
-        reader = csv.reader(f)
-        next(reader, None)  # 跳過標頭 X_m,Y_m,Z_m
-        for seq, row in enumerate(reader, start=1):
-            if len(row) < 3:
-                continue
-            x_m, y_m, z_m = float(row[0]), float(row[1]), float(row[2])
-            if z_m > MAX_ALT_LIMIT:
-                print(f"⚠️ [航點警告] WP #{seq} 高度 {z_m:.1f}m 超過安全上限，已自動限制為 7.0m")
-                z_m = 7.0
-            dx = x_m - home_x_in_img
-            dy = y_m - home_y_in_img
-            waypoints.append((seq, dx, dy, z_m))
+def receive_vla_waypoints_udp(listen_port=5007, home_x_in_img=0.0, home_y_in_img=0.0, takeoff_alt=7.0):
+    """監聽 UDP Port 5007，等待機載端 VLA 傳送本地 ENU 公尺航點"""
+    sock_wp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock_wp.bind(("0.0.0.0", listen_port))
+    print(f"\n[Ground Controller] 正在監聽 Port {listen_port}，等待機載端 VLA 傳送巡檢航點...")
 
-    if not waypoints:
-        raise ValueError(f"CSV 檔案 {csv_path} 中沒有有效航點。")
+    try:
+        while True:
+            data, addr = sock_wp.recvfrom(65535)
+            payload = json.loads(data.decode("utf-8"))
+            raw_wps = payload.get("waypoints", [])
+            if not raw_wps:
+                continue
+
+            waypoints = []
+            for seq, pt in enumerate(raw_wps, start=1):
+                x_m, y_m, z_m = float(pt[0]), float(pt[1]), float(pt[2])
+                if z_m > MAX_ALT_LIMIT:
+                    z_m = 7.0
+                dx = x_m - home_x_in_img
+                dy = y_m - home_y_in_img
+                waypoints.append((seq, dx, dy, z_m))
+
+            print(f"✅ 已從機載端 {addr[0]} 接收 {len(waypoints)} 個 VLA 巡檢航點！")
+            break
+    finally:
+        sock_wp.close()
 
     takeoff_alt = min(takeoff_alt, MAX_ALT_LIMIT)
-    mission_yaw = None  # 沿用無人機起飛當下的機頭朝向
+    mission_yaw = None
     return takeoff_alt, mission_yaw, waypoints
 
 
@@ -113,10 +117,9 @@ class Altitude_ETM_Controller:
 
 
 class Fuzzy_ETM_Core:
-    def __init__(self, omega, f1, f2, ar):
-        self.Omega, self.F1, self.F2, self.Ar = omega, f1, f2, ar
+    def __init__(self, omega, f1, f2):
+        self.Omega, self.F1, self.F2 = omega, f1, f2
         self.last_sent_error, self.filtered_error = np.zeros(2), np.zeros(2)
-        self.ref_state = np.zeros(2, dtype=float)
         self.last_control_u, self.prev_final_u = 0.0, 0.0
         self.first_run, self.last_trigger_time = True, 0.0
 
@@ -154,23 +157,20 @@ class Fuzzy_ETM_Core:
 
 
 # ==========================================
-# 4. 主程式 (VLA CSV Waypoints 巡檢模式)
+# 4. 主程式 (VLA UDP Waypoints 巡檢模式)
 # ==========================================
 def main():
     PI_IP = input("請輸入樹莓派/Jetson IP (本地模擬請輸入 127.0.0.1): ").strip()
     if not PI_IP:
         PI_IP = "127.0.0.1"
 
-    takeoff_alt, mission_yaw, waypoints = load_vla_csv_waypoints(
-        VLA_CSV_PATH,
+    takeoff_alt, mission_yaw, waypoints = receive_vla_waypoints_udp(
+        listen_port=UDP_WP_LISTEN_PORT,
         home_x_in_img=HOME_X_IN_IMG,
         home_y_in_img=HOME_Y_IN_IMG,
         takeoff_alt=TAKEOFF_ALT_M
     )
-    print(f"\n[Ground Controller] 已從 {VLA_CSV_PATH} 載入 {len(waypoints)} 個巡檢航點 | 起飛高度: {takeoff_alt:.1f}m")
-
-    UDP_LISTEN_PORT = 5006  # 接收飛控物理狀態
-    UDP_SEND_PORT = 5005    # 發送控制指令給飛控
+    print(f"[Ground Controller] 起飛高度: {takeoff_alt:.1f}m | 監聽狀態: Port {UDP_LISTEN_PORT} | 發送指令: Port {UDP_SEND_PORT}")
 
     sock_recv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock_recv.bind(("0.0.0.0", UDP_LISTEN_PORT))
@@ -179,8 +179,8 @@ def main():
     sock_send = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 
     alt_ctrl = Altitude_ETM_Controller()
-    etm_pos_x = Fuzzy_ETM_Core(OMEGA_POS, F1_POS, F2_POS, AR_POS)
-    etm_pos_y = Fuzzy_ETM_Core(OMEGA_POS, F1_POS, F2_POS, AR_POS)
+    etm_pos_x = Fuzzy_ETM_Core(OMEGA_POS, F1_POS, F2_POS)
+    etm_pos_y = Fuzzy_ETM_Core(OMEGA_POS, F1_POS, F2_POS)
 
     log_data = []
     home_initialized = False
@@ -193,8 +193,6 @@ def main():
     hover_start_time = None
     land_start_time = 0.0
     land_start_z = 0.0
-
-    print(f"[Ground Controller] 監聽物理狀態: Port {UDP_LISTEN_PORT} | 發送控制指令: Port {UDP_SEND_PORT}")
 
     start_time = prev_time = None
     last_print_time = last_send_time = 0.0
@@ -245,7 +243,6 @@ def main():
                     tgt_y = home_y + dy
                     tgt_z = wp_z
 
-                    # 水平方向線性插值推進虛擬參考點
                     rem_x, rem_y = tgt_x - ref_x, tgt_y - ref_y
                     dist_ref_xy = math.hypot(rem_x, rem_y)
                     step_xy = CRUISE_SPEED * dt
@@ -255,7 +252,6 @@ def main():
                     else:
                         ref_x, ref_y = tgt_x, tgt_y
 
-                    # 垂直方向線性插值推進高度參考點
                     rem_z = tgt_z - ref_z
                     step_z = VERTICAL_SPEED * dt
                     if abs(rem_z) > step_z:
@@ -263,7 +259,6 @@ def main():
                     else:
                         ref_z = tgt_z
 
-                    # 判定無人機是否抵達當前航點
                     dist_uav_xy = math.hypot(x - tgt_x, y - tgt_y)
                     dist_uav_z = abs(z - tgt_z)
                     if dist_ref_xy <= step_xy and dist_uav_xy < WP_ACCEPT_RADIUS and dist_uav_z < 0.5:
