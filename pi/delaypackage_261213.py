@@ -15,6 +15,8 @@ import math
 import random
 from collections import deque
 import argparse
+import json
+
 
 from px4_msgs.msg import (
     VehicleLocalPosition,
@@ -33,6 +35,7 @@ WINDOWS_IP = "127.0.0.1"
 #localhost 127.0.0.1
 UDP_SEND_PORT = 5006   # Ubuntu -> Windows (state)
 UDP_RECV_PORT = 5005   # Windows -> Ubuntu (cmd)
+UDP_HOME_PORT = 5009   # Ubuntu -> Windows UI (PX4 Home 參考經緯度)
 
 # =========================
 # 網路模擬設定 (Network Simulation)
@@ -74,6 +77,8 @@ class PX4DDS_UDP_Offboard_Attitude(Node):
         self.sock.bind(("0.0.0.0", UDP_RECV_PORT))
         self.sock.setblocking(False)
         self.windows_addr = (WINDOWS_IP, UDP_SEND_PORT)
+        self.home_addr = (WINDOWS_IP, UDP_HOME_PORT)
+        self._last_home_pub = 0.0
 
         # ---------- 網路模擬佇列 ----------
         self.delayed_send_queue = deque()
@@ -81,6 +86,21 @@ class PX4DDS_UDP_Offboard_Attitude(Node):
 
         # ---------- State ----------
         self.have_lpos = False
+        now = time.time()
+        if getattr(msg, "xy_global", False) and (now - self._last_home_pub >= 1.0):
+            ref_lat = float(msg.ref_lat)
+            ref_lon = float(msg.ref_lon)
+            if not (math.isnan(ref_lat) or math.isnan(ref_lon)):
+                self._last_home_pub = now
+                try:
+                    home_pkt = json.dumps({
+                        "ref_lat": ref_lat,
+                        "ref_lon": ref_lon,
+                        "xy_global": True,
+                    }).encode("utf-8")
+                    self.sock.sendto(home_pkt, self.home_addr)
+                except Exception:
+                    pass
         self.have_att = False
         self.x = self.y = self.z = 0.0
         self.vx = self.vy = self.vz = 0.0

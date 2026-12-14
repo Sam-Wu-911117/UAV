@@ -18,8 +18,8 @@ from tkinter import ttk, filedialog, messagebox
 
 import numpy as np
 from PIL import Image, ImageTk
-import speech_recognition as sr
 import sounddevice as sd
+import speech_recognition as sr
 import tkintermapview
 
 EARTH_RADIUS_M = 6378137.0
@@ -37,31 +37,51 @@ def latlon_to_tile_xy(lat, lon, zoom):
     return x, y
 
 
-def fetch_satellite_crop(center_lat, center_lon, zoom=19, grid_radius=1, out_path="map_capture.png"):
+def fetch_map_view_crop(center_lat, center_lon, home_lat, home_lon, zoom, view_w, view_h, out_path="map_capture.png"):
     """
-    下載以 (center_lat, center_lon) 為中心之正北 Google 衛星圖磚並無縫拼接。
-    回傳：(圖片路徑, 中心點像素 (cx, cy), 每像素公尺數 m_per_px)
+    依照地圖元件當前的中心點、縮放層級與視窗大小，精準裁切使用者放大後的衛星畫面。
+    回傳：(圖片路徑, Home 點在裁切圖上的像素 (home_u, home_v), 每像素公尺數 m_per_px)
     """
+    zoom = min(20, max(15, int(round(zoom))))
+    view_w = max(320, int(view_w))
+    view_h = max(320, int(view_h))
+
     cx_tile, cy_tile = latlon_to_tile_xy(center_lat, center_lon, zoom)
-    ix0, iy0 = int(math.floor(cx_tile)), int(math.floor(cy_tile))
-    grid_n = 2 * grid_radius + 1
-    canvas = Image.new("RGB", (grid_n * TILE_SIZE, grid_n * TILE_SIZE))
+    hx_tile, hy_tile = latlon_to_tile_xy(home_lat, home_lon, zoom)
+
+    # 計算目前視窗四個邊界對應的圖磚座標範圍
+    tl_x = cx_tile - (view_w / 2.0) / TILE_SIZE
+    tl_y = cy_tile - (view_h / 2.0) / TILE_SIZE
+    br_x = cx_tile + (view_w / 2.0) / TILE_SIZE
+    br_y = cy_tile + (view_h / 2.0) / TILE_SIZE
+
+    tx_min, tx_max = int(math.floor(tl_x)), int(math.floor(br_x))
+    ty_min, ty_max = int(math.floor(tl_y)), int(math.floor(br_y))
+
+    full_w = (tx_max - tx_min + 1) * TILE_SIZE
+    full_h = (ty_max - ty_min + 1) * TILE_SIZE
+    mosaic = Image.new("RGB", (full_w, full_h))
 
     headers = {"User-Agent": "Mozilla/5.0"}
-    for dx in range(-grid_radius, grid_radius + 1):
-        for dy in range(-grid_radius, grid_radius + 1):
-            tx, ty = ix0 + dx, iy0 + dy
+    for tx in range(tx_min, tx_max + 1):
+        for ty in range(ty_min, ty_max + 1):
             url = f"https://mt0.google.com/vt/lyrs=s&hl=en&x={tx}&y={ty}&z={zoom}&s=Ga"
             req = urllib.request.Request(url, headers=headers)
             with urllib.request.urlopen(req, timeout=10) as resp:
                 tile_img = Image.open(io.BytesIO(resp.read())).convert("RGB")
-            canvas.paste(tile_img, ((dx + grid_radius) * TILE_SIZE, (dy + grid_radius) * TILE_SIZE))
+            mosaic.paste(tile_img, ((tx - tx_min) * TILE_SIZE, (ty - ty_min) * TILE_SIZE))
 
-    home_u = (cx_tile - (ix0 - grid_radius)) * TILE_SIZE
-    home_v = (cy_tile - (iy0 - grid_radius)) * TILE_SIZE
+    # 依視窗範圍精準裁切
+    crop_left = int(round((tl_x - tx_min) * TILE_SIZE))
+    crop_top = int(round((tl_y - ty_min) * TILE_SIZE))
+    cropped = mosaic.crop((crop_left, crop_top, crop_left + view_w, crop_top + view_h))
+    cropped.save(out_path)
+
+    # 計算 Home 點在此裁切圖上的精確像素座標（支援 Home 位於視窗外）
+    home_u = (hx_tile - tl_x) * TILE_SIZE
+    home_v = (hy_tile - tl_y) * TILE_SIZE
     m_per_px = 156543.03392 * math.cos(math.radians(center_lat)) / (2.0 ** zoom)
 
-    canvas.save(out_path)
     return out_path, (home_u, home_v), m_per_px
 
 
@@ -93,7 +113,7 @@ def pixels_to_enu(waypoints_uv, uv_a, enu_a, scale_m_per_px, delta_theta, alt_m)
     return enu_wps
 
 
-def is_tcp_open(host, port, timeout=1.0):
+def is_tcp_open(host, port, timeout=0.8):
     """檢查遠端 TCP 服務埠是否已開啟"""
     try:
         with socket.create_connection((host, int(port)), timeout=timeout):
@@ -135,13 +155,13 @@ def request_onboard_planner(pi_ip, planner_port, img_path, instruction, alt_m):
 
 
 # ==========================================
-# 2. VLA 無人機巡檢操作介面 (GUI - 控制器端)
+# 2. VLA 無人機巡檢操作介面 (精簡版＋左右並排)
 # ==========================================
 class VLAMissionUI(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("UAV 太陽能板 VLA 自主巡檢地面站介面 (控制器端｜模擬／實機通用)")
-        self.geometry("1280x820")
+        self.title("UAV 太陽能板 VLA 自主巡檢地面站")
+        self.geometry("1480x820")
 
         # 底層子程序與連線狀態
         self.proc_bridge = None
@@ -150,100 +170,103 @@ class VLAMissionUI(tk.Tk):
         self.is_connected = False
         self.protocol("WM_DELETE_WINDOW", self._on_closing)
 
-        # 狀態資料
-        self.current_img_path = None
-        self.orig_img_size = (1, 1)
-        self.display_scale = 1.0
-        self.ref_uv_a = None
-        self.ref_uv_b = None
-        self.pick_mode = None  # "A" or "B"
-        self.ready_enu_waypoints = []
-
-        self._build_layout()
-
-    def _build_layout(self):
-        # 左側控制面板
-        left = ttk.Frame(self, padding=10, width=395)
-        left.pack(side=tk.LEFT, fill=tk.Y)
-        left.pack_propagate(False)
-
-        # --- 區塊 1：系統連線設定（單一連線按鈕 ＋ 狀態燈） ---
-        f_conn = ttk.LabelFrame(left, text="1. 無人機系統連線設定", padding=8)
-        f_conn.pack(fill=tk.X, pady=4)
-
+        # 進階連線參數（收納於進階設定視窗）
         self.var_pi_ip = tk.StringVar(value="127.0.0.1")
         self.var_gcs_ip = tk.StringVar(value="127.0.0.1")
         self.var_gcs_port = tk.IntVar(value=5007)
         self.var_planner_port = tk.IntVar(value=5008)
-        self.var_alt = tk.DoubleVar(value=7.0)
         self.var_bridge_mode = tk.StringVar(value="wsl")
         self.var_ssh_user = tk.StringVar(value="jetson")
         self.var_bridge_path = tk.StringVar(value="~/python/delaypackage_261213.py")
+        self.var_wsl_python = tk.StringVar(value="python3")  # 若使用 venv/conda 可於進階設定改填完整路徑
+        self.var_alt = tk.DoubleVar(value=7.0)
 
-        self._add_row(f_conn, "機載/WSL IP (PI_IP):", self.var_pi_ip)
-        self._add_row(f_conn, "控制器 IP (GCS_IP):", self.var_gcs_ip)
-        self._add_row(f_conn, "巡檢高度 (m):", self.var_alt)
+        # 狀態資料
+        self.current_img_path = None
+        self.display_scale = 1.0
+        self.ref_uv_a = None
+        self.ref_uv_b = None
+        self.pick_mode = None
+        self.ready_enu_waypoints = []
 
-        bm_frame = ttk.Frame(f_conn)
-        bm_frame.pack(fill=tk.X, pady=2)
-        ttk.Label(bm_frame, text="執行環境:", width=16).pack(side=tk.LEFT)
-        ttk.Radiobutton(bm_frame, text="WSL 模擬", variable=self.var_bridge_mode, value="wsl").pack(side=tk.LEFT)
-        ttk.Radiobutton(bm_frame, text="Jetson 實機", variable=self.var_bridge_mode, value="ssh").pack(side=tk.LEFT)
+        self.preview_pil_img = None
+        self.base_scale = 1.0
+        self.zoom_factor = 1.0
+        self.pan_x = 0.0
+        self.pan_y = 0.0
+        self._drag_last = None
 
-        self._add_row(f_conn, "機載腳本路徑:", self.var_bridge_path)
-        self._add_row(f_conn, "SSH 帳號 (實機用):", self.var_ssh_user)
+        self._build_layout()
+
+    def _build_layout(self):
+        # 左側精簡操作面板
+        left = ttk.Frame(self, padding=10, width=340)
+        left.pack(side=tk.LEFT, fill=tk.Y)
+        left.pack_propagate(False)
+
+        # --- 區塊 1：無人機連線（精簡使用者視角） ---
+        f_conn = ttk.LabelFrame(left, text="1. 無人機連線", padding=8)
+        f_conn.pack(fill=tk.X, pady=4)
+
+        mode_row = ttk.Frame(f_conn)
+        mode_row.pack(fill=tk.X, pady=2)
+        ttk.Radiobutton(mode_row, text="模擬模式", variable=self.var_bridge_mode, value="wsl").pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Radiobutton(mode_row, text="實機模式", variable=self.var_bridge_mode, value="ssh").pack(side=tk.LEFT)
+        ttk.Button(mode_row, text="⚙️ 進階設定", width=11, command=self._open_advanced_settings).pack(side=tk.RIGHT)
+
+        self._add_row(f_conn, "巡檢高度 (m):", self.var_alt, label_w=14)
 
         conn_bar = ttk.Frame(f_conn)
         conn_bar.pack(fill=tk.X, pady=(6, 2))
-        self.btn_connect = ttk.Button(conn_bar, text="🔌 連線無人機系統", command=self._toggle_connect)
+        self.btn_connect = ttk.Button(conn_bar, text="🔌 連線無人機", command=self._toggle_connect)
         self.btn_connect.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 8))
         self.lbl_conn_led = ttk.Label(conn_bar, text="🔴 未連線", foreground="#c0392b", font=("Microsoft JhengHei", 9, "bold"))
         self.lbl_conn_led.pack(side=tk.RIGHT)
 
-        # --- 區塊 2：影像來源選擇（地圖套件 / 本機圖片） ---
+        # --- 區塊 2：場域影像來源 ---
         f_src = ttk.LabelFrame(left, text="2. 場域影像來源", padding=8)
         f_src.pack(fill=tk.X, pady=4)
 
         self.var_source_mode = tk.StringVar(value="map")
         r_frame = ttk.Frame(f_src)
         r_frame.pack(fill=tk.X)
-        ttk.Radiobutton(r_frame, text="地圖套件 (自動正北與尺度)", variable=self.var_source_mode, value="map", command=self._switch_mode).pack(anchor=tk.W)
-        ttk.Radiobutton(r_frame, text="本機圖片 (兩點參考點校正)", variable=self.var_source_mode, value="image", command=self._switch_mode).pack(anchor=tk.W)
+        ttk.Radiobutton(r_frame, text="衛星地圖定位", variable=self.var_source_mode, value="map", command=self._switch_mode).pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Radiobutton(r_frame, text="本機空拍圖", variable=self.var_source_mode, value="image", command=self._switch_mode).pack(side=tk.LEFT)
 
         # 地圖模式子面板
         self.f_map_opts = ttk.Frame(f_src, padding=(0, 6, 0, 0))
         self.f_map_opts.pack(fill=tk.X)
-        self.var_lat = tk.DoubleVar(value=23.5630147)
-        self.var_lon = tk.DoubleVar(value=120.4690667)
+        self.var_lat = tk.DoubleVar(value=23.5628895)
+        self.var_lon = tk.DoubleVar(value=120.4690680)
         self.var_zoom = tk.IntVar(value=19)
-        self._add_row(self.f_map_opts, "Home 緯度 (Lat):", self.var_lat)
-        self._add_row(self.f_map_opts, "Home 經度 (Lon):", self.var_lon)
-        self._add_row(self.f_map_opts, "衛星圖縮放 (18~20):", self.var_zoom)
-        ttk.Button(self.f_map_opts, text="定位地圖至 Home 座標", command=self._locate_map).pack(fill=tk.X, pady=3)
+        self._add_row(self.f_map_opts, "Home 緯度:", self.var_lat, label_w=14)
+        self._add_row(self.f_map_opts, "Home 經度:", self.var_lon, label_w=14)
+        self._add_row(self.f_map_opts, "地圖縮放:", self.var_zoom, label_w=14)
+        ttk.Button(self.f_map_opts, text="定位地圖至 Home", command=self._locate_map).pack(fill=tk.X, pady=3)
 
         # 圖片模式子面板
         self.f_img_opts = ttk.Frame(f_src, padding=(0, 6, 0, 0))
         ttk.Button(self.f_img_opts, text="📂 選擇本機空拍圖", command=self._load_local_image).pack(fill=tk.X, pady=2)
         btn_ab = ttk.Frame(self.f_img_opts)
         btn_ab.pack(fill=tk.X, pady=2)
-        ttk.Button(btn_ab, text="點選參考點 A (Home)", command=lambda: self._start_pick("A")).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=2)
+        ttk.Button(btn_ab, text="點選 A (Home)", command=lambda: self._start_pick("A")).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=2)
         ttk.Button(btn_ab, text="點選參考點 B", command=lambda: self._start_pick("B")).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=2)
         self.var_b_east = tk.DoubleVar(value=43.0)
         self.var_b_north = tk.DoubleVar(value=0.0)
-        self._add_row(self.f_img_opts, "點 B 相對東向 E (m):", self.var_b_east)
-        self._add_row(self.f_img_opts, "點 B 相對北向 N (m):", self.var_b_north)
+        self._add_row(self.f_img_opts, "點 B 東向 E(m):", self.var_b_east, label_w=14)
+        self._add_row(self.f_img_opts, "點 B 北向 N(m):", self.var_b_north, label_w=14)
         self.lbl_ref_status = ttk.Label(self.f_img_opts, text="尚未選取參考點 A / B", foreground="gray")
         self.lbl_ref_status.pack(anchor=tk.W)
 
         # --- 區塊 3：自然語言與語音輸入 ---
-        f_lang = ttk.LabelFrame(left, text="3. 自然語言／語音任務指令", padding=8)
+        f_lang = ttk.LabelFrame(left, text="3. 任務指令（文字／語音）", padding=8)
         f_lang.pack(fill=tk.X, pady=4)
 
         self.txt_inst = tk.Text(f_lang, height=3, wrap=tk.WORD)
         self.txt_inst.insert("1.0", "請以類牛耕法從右下角開始、左上角結束，巡檢所有太陽能板，並避開樹木。")
         self.txt_inst.pack(fill=tk.X, pady=2)
 
-        ttk.Button(f_lang, text="🎤 語音輸入指令 (中文)", command=self._start_voice_input).pack(fill=tk.X, pady=2)
+        ttk.Button(f_lang, text="🎤 語音輸入指令 (5秒中文)", command=self._start_voice_input).pack(fill=tk.X, pady=2)
 
         # --- 區塊 4：核心雙按鈕（規劃 ／ 起飛） ---
         f_act = ttk.LabelFrame(left, text="4. 任務執行 (HITL)", padding=8)
@@ -259,18 +282,17 @@ class VLAMissionUI(tk.Tk):
         self.btn_takeoff.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(4, 0), ipady=6)
 
         # 狀態日誌
-        self.lbl_status = ttk.Label(left, text="請先點擊「🔌 連線無人機系統」，再進行規劃與起飛。", wraplength=365, foreground="blue")
+        self.lbl_status = ttk.Label(left, text="請先點擊「🔌 連線無人機」，再進行規劃與起飛。", wraplength=315, foreground="blue")
         self.lbl_status.pack(fill=tk.X, pady=6)
 
-        # 右側檢視區（分頁：互動地圖 / 圖片與航點預覽）
-        right = ttk.Notebook(self)
-        right.pack(side=tk.RIGHT, expand=True, fill=tk.BOTH, padx=6, pady=6)
-        self.notebook = right
+        # 右側主視區：衛星地圖（左）與航點預覽（右）並排
+        paned = ttk.PanedWindow(self, orient=tk.HORIZONTAL)
+        paned.pack(side=tk.RIGHT, expand=True, fill=tk.BOTH, padx=6, pady=6)
 
-        # 分頁 1：地圖套件
-        self.tab_map = ttk.Frame(right)
-        right.add(self.tab_map, text="🌍 衛星地圖 (Home 定位)")
-        self.map_widget = tkintermapview.TkinterMapView(self.tab_map, corner_radius=0)
+        # 左側窗格：衛星地圖
+        pane_map = ttk.LabelFrame(paned, text="🌍 衛星地圖（點擊可設定 Home 位置）", padding=4)
+        paned.add(pane_map, weight=1)
+        self.map_widget = tkintermapview.TkinterMapView(pane_map, corner_radius=0)
         self.map_widget.pack(fill=tk.BOTH, expand=True)
         self.map_widget.set_tile_server("https://mt0.google.com/vt/lyrs=s&hl=en&x={x}&y={y}&z={z}&s=Ga", max_zoom=20)
         self.map_widget.set_position(self.var_lat.get(), self.var_lon.get())
@@ -278,18 +300,48 @@ class VLAMissionUI(tk.Tk):
         self.home_marker = self.map_widget.set_marker(self.var_lat.get(), self.var_lon.get(), text="Home")
         self.map_widget.add_left_click_map_command(self._on_map_click)
 
-        # 分頁 2：航點圖與參考點畫布
-        self.tab_preview = ttk.Frame(right)
-        right.add(self.tab_preview, text="🖼️ 航點預覽與審核")
-        self.canvas = tk.Canvas(self.tab_preview, bg="#1e1e1e")
-        self.canvas.pack(fill=tk.BOTH, expand=True)
-        self.canvas.bind("<Button-1>", self._on_canvas_click)
+        # 右側窗格：航點預覽與審核（支援滾輪縮放＋拖曳平移）
+        pane_preview = ttk.LabelFrame(paned, text="🖼️ 航點預覽與人工審核（滾輪縮放／左鍵拖曳）", padding=4)
+        paned.add(pane_preview, weight=1)
 
-    def _add_row(self, parent, label_text, var):
+        z_bar = ttk.Frame(pane_preview)
+        z_bar.pack(fill=tk.X, pady=(0, 4))
+        ttk.Button(z_bar, text="🔍 放大 (+)", width=10, command=lambda: self._zoom_preview(1.25)).pack(side=tk.LEFT, padx=2)
+        ttk.Button(z_bar, text="🔎 縮小 (-)", width=10, command=lambda: self._zoom_preview(0.8)).pack(side=tk.LEFT, padx=2)
+        ttk.Button(z_bar, text="↺ 重置視圖", width=10, command=self._reset_preview_zoom).pack(side=tk.LEFT, padx=2)
+        self.lbl_zoom = ttk.Label(z_bar, text="100%")
+        self.lbl_zoom.pack(side=tk.RIGHT, padx=6)
+
+        self.canvas = tk.Canvas(pane_preview, bg="#1e1e1e")
+        self.canvas.pack(fill=tk.BOTH, expand=True)
+        self.canvas.bind("<Button-1>", self._on_canvas_press)
+        self.canvas.bind("<B1-Motion>", self._on_canvas_drag)
+        self.canvas.bind("<MouseWheel>", self._on_canvas_wheel)
+
+    def _add_row(self, parent, label_text, var, label_w=20):
         row = ttk.Frame(parent)
         row.pack(fill=tk.X, pady=2)
-        ttk.Label(row, text=label_text, width=20).pack(side=tk.LEFT)
+        ttk.Label(row, text=label_text, width=label_w).pack(side=tk.LEFT)
         ttk.Entry(row, textvariable=var).pack(side=tk.RIGHT, expand=True, fill=tk.X)
+
+    # --- 進階連線設定彈窗（隱藏工程參數） ---
+    def _open_advanced_settings(self):
+        win = tk.Toplevel(self)
+        win.title("進階連線設定（工程參數）")
+        win.geometry("380x260")
+        win.transient(self)
+        win.grab_set()
+
+        frame = ttk.Frame(win, padding=12)
+        frame.pack(fill=tk.BOTH, expand=True)
+        self._add_row(frame, "機載/WSL IP (PI_IP):", self.var_pi_ip)
+        self._add_row(frame, "控制器 IP (GCS_IP):", self.var_gcs_ip)
+        self._add_row(frame, "航點 UDP Port:", self.var_gcs_port)
+        self._add_row(frame, "機載 Planner Port:", self.var_planner_port)
+        self._add_row(frame, "橋接腳本路徑:", self.var_bridge_path)
+        self._add_row(frame, "SSH 帳號 (實機用):", self.var_ssh_user)
+        self._add_row(frame, "機載 Python 路徑:", self.var_wsl_python)
+        ttk.Button(frame, text="確定儲存", command=win.destroy).pack(fill=tk.X, pady=(12, 0))
 
     def _update_takeoff_state(self):
         if self.is_connected and len(self.ready_enu_waypoints) > 0:
@@ -297,7 +349,7 @@ class VLAMissionUI(tk.Tk):
         else:
             self.btn_takeoff.config(state=tk.DISABLED)
 
-    # --- 單一連線／斷線控制（自動管理橋接、控制器與機載 Planner） ---
+    # --- 單一連線／斷線控制 ---
     def _toggle_connect(self):
         if self.is_connected:
             self._disconnect_all()
@@ -312,7 +364,6 @@ class VLAMissionUI(tk.Tk):
         creation_flags = subprocess.CREATE_NEW_CONSOLE if sys.platform == "win32" else 0
 
         try:
-            # 1. 啟動機載端橋接 (delaypackage_261213.py)
             bridge_cmd_str = (
                 f"source /opt/ros/humble/setup.bash && "
                 f"source ~/ros2_ws/install/setup.bash 2>/dev/null || true; "
@@ -325,20 +376,17 @@ class VLAMissionUI(tk.Tk):
                 cmd_bridge = ["ssh", f"{ssh_user}@{pi_ip}", bridge_cmd_str]
             self.proc_bridge = subprocess.Popen(cmd_bridge, creationflags=creation_flags)
 
-            # 2. 啟動地面站控制器 (vla_gc_261213_2.py)
             cmd_gc = [sys.executable, "vla_gc_261213_2.py", "--pi-ip", pi_ip, "--no-confirm"]
             self.proc_gc = subprocess.Popen(cmd_gc, creationflags=creation_flags)
 
-            # 3. 若機載端 Planner (Port 5008) 尚未啟動且為 WSL 模式，背景自動喚醒
             if mode == "wsl" and not is_tcp_open(pi_ip, planner_port, timeout=0.6):
-                cmd_planner = ["wsl", "-e", "bash", "-lc", f"cd {planner_dir} && python3 planner_agent.py"]
-                self.proc_planner = subprocess.Popen(cmd_planner, creationflags=creation_flags)
-
+                self._launch_wsl_planner()
+                
             self.is_connected = True
             self.btn_connect.config(text="⏹ 斷開連線")
             self.lbl_conn_led.config(text="🟢 已連線", foreground="#27ae60")
             self._update_takeoff_state()
-            self._set_status(f"✅ 系統已連線 ({mode.upper()})｜機載 {pi_ip} <-> 地面 {gcs_ip}")
+            self._set_status(f"✅ 系統已連線（{'模擬' if mode == 'wsl' else '實機'}模式）。")
         except Exception as e:
             self._disconnect_all()
             messagebox.showerror("連線失敗", str(e))
@@ -347,14 +395,12 @@ class VLAMissionUI(tk.Tk):
         for p in (self.proc_gc, self.proc_bridge, self.proc_planner):
             if p and p.poll() is None:
                 p.terminate()
-        self.proc_gc = None
-        self.proc_bridge = None
-        self.proc_planner = None
+        self.proc_gc = self.proc_bridge = self.proc_planner = None
         self.is_connected = False
-        self.btn_connect.config(text="🔌 連線無人機系統")
+        self.btn_connect.config(text="🔌 連線無人機")
         self.lbl_conn_led.config(text="🔴 未連線", foreground="#c0392b")
         self._update_takeoff_state()
-        self._set_status("⏹ 已斷開連線，所有底層服務已停止。")
+        self._set_status("⏹ 已斷開連線，底層服務已停止。")
 
     def _on_closing(self):
         self._disconnect_all()
@@ -365,11 +411,9 @@ class VLAMissionUI(tk.Tk):
         if self.var_source_mode.get() == "map":
             self.f_img_opts.pack_forget()
             self.f_map_opts.pack(fill=tk.X)
-            self.notebook.select(self.tab_map)
         else:
             self.f_map_opts.pack_forget()
             self.f_img_opts.pack(fill=tk.X)
-            self.notebook.select(self.tab_preview)
 
     def _locate_map(self):
         lat, lon, zoom = self.var_lat.get(), self.var_lon.get(), self.var_zoom.get()
@@ -392,14 +436,13 @@ class VLAMissionUI(tk.Tk):
         self.ref_uv_a = self.ref_uv_b = None
         self.lbl_ref_status.config(text="請依序點選參考點 A (Home) 與點 B")
         self._show_image_on_canvas(path)
-        self.notebook.select(self.tab_preview)
 
     def _start_pick(self, which):
         if not self.current_img_path:
             messagebox.showwarning("提示", "請先載入本機空拍圖。")
             return
         self.pick_mode = which
-        self._set_status(f"請在右側圖片上點擊【參考點 {which}】位置...")
+        self._set_status(f"請在右側畫布上點擊【參考點 {which}】位置...")
 
     def _on_canvas_click(self, event):
         if self.pick_mode not in ("A", "B"):
@@ -416,27 +459,87 @@ class VLAMissionUI(tk.Tk):
         self.lbl_ref_status.config(text=f"A={self.ref_uv_a is not None}, B={self.ref_uv_b is not None}")
 
     def _show_image_on_canvas(self, img_path):
-        pil_img = Image.open(img_path).convert("RGB")
-        self.orig_img_size = pil_img.size
+        self.preview_pil_img = Image.open(img_path).convert("RGB")
         self.canvas.update_idletasks()
-        cw = max(600, self.canvas.winfo_width())
+        cw = max(480, self.canvas.winfo_width())
         ch = max(450, self.canvas.winfo_height())
-        self.display_scale = min(cw / pil_img.width, ch / pil_img.height, 1.0)
-        new_size = (int(pil_img.width * self.display_scale), int(pil_img.height * self.display_scale))
-        self.tk_img = ImageTk.PhotoImage(pil_img.resize(new_size, Image.Resampling.LANCZOS))
-        self.canvas.delete("all")
-        self.canvas.create_image(0, 0, anchor=tk.NW, image=self.tk_img)
+        self.base_scale = min(cw / self.preview_pil_img.width, ch / self.preview_pil_img.height, 1.0)
+        self.zoom_factor = 1.0
+        self.pan_x = 0.0
+        self.pan_y = 0.0
+        self._redraw_canvas()
 
-    # --- 語音輸入 ---
+    def _redraw_canvas(self):
+        if self.preview_pil_img is None:
+            return
+        total_scale = self.base_scale * self.zoom_factor
+        self.display_scale = total_scale
+        new_w = max(1, int(self.preview_pil_img.width * total_scale))
+        new_h = max(1, int(self.preview_pil_img.height * total_scale))
+        resized = self.preview_pil_img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+        self.tk_img = ImageTk.PhotoImage(resized)
+        self.canvas.delete("all")
+        self.canvas.create_image(self.pan_x, self.pan_y, anchor=tk.NW, image=self.tk_img)
+        self.lbl_zoom.config(text=f"{int(round(self.zoom_factor * 100))}%")
+
+    def _zoom_preview(self, factor, center_x=None, center_y=None):
+        if self.preview_pil_img is None:
+            return
+        new_zoom = min(8.0, max(0.5, self.zoom_factor * factor))
+        ratio = new_zoom / self.zoom_factor
+        if center_x is None or center_y is None:
+            center_x = self.canvas.winfo_width() / 2.0
+            center_y = self.canvas.winfo_height() / 2.0
+        self.pan_x = center_x - (center_x - self.pan_x) * ratio
+        self.pan_y = center_y - (center_y - self.pan_y) * ratio
+        self.zoom_factor = new_zoom
+        self._redraw_canvas()
+
+    def _reset_preview_zoom(self):
+        self.zoom_factor = 1.0
+        self.pan_x = 0.0
+        self.pan_y = 0.0
+        self._redraw_canvas()
+
+    def _on_canvas_wheel(self, event):
+        factor = 1.15 if event.delta > 0 else (1.0 / 1.15)
+        self._zoom_preview(factor, event.x, event.y)
+
+    def _on_canvas_press(self, event):
+        if self.pick_mode in ("A", "B"):
+            u = (event.x - self.pan_x) / self.display_scale
+            v = (event.y - self.pan_y) / self.display_scale
+            if self.pick_mode == "A":
+                self.ref_uv_a = (u, v)
+                self.canvas.create_oval(event.x - 5, event.y - 5, event.x + 5, event.y + 5, fill="cyan", outline="black", tags="ref")
+            else:
+                self.ref_uv_b = (u, v)
+                self.canvas.create_oval(event.x - 5, event.y - 5, event.x + 5, event.y + 5, fill="orange", outline="black", tags="ref")
+            self.pick_mode = None
+            self.lbl_ref_status.config(text=f"A={self.ref_uv_a is not None}, B={self.ref_uv_b is not None}")
+            return
+        self._drag_last = (event.x, event.y)
+
+    def _on_canvas_drag(self, event):
+        if self.pick_mode in ("A", "B") or self._drag_last is None or self.preview_pil_img is None:
+            return
+        dx = event.x - self._drag_last[0]
+        dy = event.y - self._drag_last[1]
+        self._drag_last = (event.x, event.y)
+        self.pan_x += dx
+        self.pan_y += dy
+        self._redraw_canvas()
+
+    # --- 語音輸入 (sounddevice 相容 Python 3.14) ---
     def _start_voice_input(self):
-        self._set_status("🎤 請說話（監聽中，請說出中文巡檢指令）...")
+        self._set_status("🎤 錄音中（5 秒），請說出中文巡檢指令...")
         threading.Thread(target=self._voice_worker, daemon=True).start()
 
     def _voice_worker(self):
         recognizer = sr.Recognizer()
         try:
             fs = 16000
-            duration = 5  # 錄音秒數
+            duration = 5
             recording = sd.rec(int(duration * fs), samplerate=fs, channels=1, dtype="int16")
             sd.wait()
             audio = sr.AudioData(recording.tobytes(), fs, 2)
@@ -455,18 +558,30 @@ class VLAMissionUI(tk.Tk):
     def _start_vla_planning(self):
         self.btn_plan.config(state=tk.DISABLED)
         self.btn_takeoff.config(state=tk.DISABLED)
-        self._set_status("⏳ 正在擷取影像並觸發機載端 VLA 航點規劃...")
-        threading.Thread(target=self._vla_worker, daemon=True).start()
+        # 在主執行緒擷取地圖當前的中心點、縮放層級與視窗寬高
+        map_center = self.map_widget.get_position()
+        map_state = (
+            map_center[0],
+            map_center[1],
+            self.map_widget.zoom,
+            self.map_widget.winfo_width(),
+            self.map_widget.winfo_height(),
+        )
+        self._set_status("⏳ 正在擷取地圖當前放大畫面並觸發機載端 VLA 規劃...")
+        threading.Thread(target=self._vla_worker, args=(map_state,), daemon=True).start()
 
-    def _vla_worker(self):
+    def _vla_worker(self, map_state):
         try:
             mode = self.var_source_mode.get()
             alt_m = float(self.var_alt.get())
             instruction = self.txt_inst.get("1.0", tk.END).strip()
 
             if mode == "map":
-                img_path, uv_a, scale_m_per_px = fetch_satellite_crop(
-                    self.var_lat.get(), self.var_lon.get(), zoom=self.var_zoom.get()
+                c_lat, c_lon, cur_zoom, vw, vh = map_state
+                img_path, uv_a, scale_m_per_px = fetch_map_view_crop(
+                    c_lat, c_lon,
+                    self.var_lat.get(), self.var_lon.get(),
+                    cur_zoom, vw, vh
                 )
                 enu_a = (0.0, 0.0)
                 delta_theta = 0.0
@@ -479,36 +594,30 @@ class VLAMissionUI(tk.Tk):
                 enu_b = (self.var_b_east.get(), self.var_b_north.get())
                 scale_m_per_px, delta_theta = compute_2pt_transform(self.ref_uv_a, self.ref_uv_b, enu_a, enu_b)
 
-            # 若機載端 Port 5008 尚未就緒且為 WSL 模式，自動喚醒並等待最多 10 秒
             pi_ip = self.var_pi_ip.get().strip()
             planner_port = int(self.var_planner_port.get())
             if self.var_bridge_mode.get() == "wsl" and not is_tcp_open(pi_ip, planner_port, timeout=0.6):
-                bridge_path = self.var_bridge_path.get().strip()
-                planner_dir = posixpath.dirname(bridge_path) or "~/python"
-                creation_flags = subprocess.CREATE_NEW_CONSOLE if sys.platform == "win32" else 0
                 if self.proc_planner is None or self.proc_planner.poll() is not None:
-                    self.proc_planner = subprocess.Popen(
-                        ["wsl", "-e", "bash", "-lc", f"cd {planner_dir} && python3 planner_agent.py"],
-                        creationflags=creation_flags
-                    )
-                for _ in range(20):
+                    self._launch_wsl_planner()
+                self.after(0, lambda: self._set_status("⏳ 正在等待機載端 AI 規劃引擎 (Port 5008) 啟動..."))
+                ready = False
+                for _ in range(60):  # 最多等待 30 秒供 torch / transformers 載入完成
                     if is_tcp_open(pi_ip, planner_port, timeout=0.5):
+                        ready = True
                         break
                     time.sleep(0.5)
+                if not ready:
+                    raise ConnectionError("機載端 Port 5008 逾時未就緒，請檢查彈出的 WSL 視窗錯誤訊息，或在「進階設定」確認機載 Python 路徑。")
 
-            # 透過 TCP Port 5008 遠端觸發機載端 planner_agent.py 執行 VLA 規劃
             resp = request_onboard_planner(pi_ip, planner_port, img_path, instruction, alt_m)
             if resp.get("status") != "ok":
                 raise RuntimeError(resp.get("message", "機載端規劃失敗"))
 
             waypoints_uv = [np.array(pt, dtype=int) for pt in resp["waypoints_uv"]]
-
-            # 地面端依衛星圖比例尺或兩點校正，換算真實相對 Home 之 ENU 公尺航點
             enu_wps = pixels_to_enu(waypoints_uv, uv_a, enu_a, scale_m_per_px, delta_theta, alt_m)
             self.ready_enu_waypoints = enu_wps
             np.savetxt("pv_boustrophedon_waypoints.csv", np.array(enu_wps), delimiter=",", header="X_m,Y_m,Z_m", comments="")
 
-            # 儲存機載端回傳的預覽軌跡圖供地面端人工審核
             out_img = "vla_waypoint_result.png"
             with open(out_img, "wb") as f:
                 f.write(base64.b64decode(resp["vis_png_b64"]))
@@ -520,13 +629,12 @@ class VLAMissionUI(tk.Tk):
 
     def _on_plan_success(self, out_img, wp_count, m_per_px):
         self._show_image_on_canvas(out_img)
-        self.notebook.select(self.tab_preview)
         self.btn_plan.config(state=tk.NORMAL)
         self._update_takeoff_state()
         if self.is_connected:
-            self._set_status(f"✅ 規劃完成！共 {wp_count} 個真實 ENU 航點（{m_per_px:.4f} m/px）。請審核圖片後按「🚀 起飛」。")
+            self._set_status(f"✅ 規劃完成！共 {wp_count} 個真實航點（{m_per_px:.4f} m/px）。請審核右圖後按「🚀 起飛」。")
         else:
-            self._set_status(f"✅ 規劃完成（{wp_count} 點），請點擊「🔌 連線無人機系統」後即可起飛。")
+            self._set_status(f"✅ 規劃完成（{wp_count} 點），請點擊「🔌 連線無人機」後即可起飛。")
 
     def _on_plan_error(self, err_msg):
         self.btn_plan.config(state=tk.NORMAL)
@@ -534,7 +642,7 @@ class VLAMissionUI(tk.Tk):
         self._set_status(f"❌ 規劃失敗：{err_msg}")
         messagebox.showerror("規劃錯誤", err_msg)
 
-    # --- 確認並一鍵起飛（派發 UDP Port 5007 至 vla_gc_261213_2.py） ---
+    # --- 確認並一鍵起飛 ---
     def _confirm_and_takeoff(self):
         if not self.is_connected or not self.ready_enu_waypoints:
             return
@@ -543,7 +651,7 @@ class VLAMissionUI(tk.Tk):
         first_wp, last_wp = self.ready_enu_waypoints[0], self.ready_enu_waypoints[-1]
 
         msg = (
-            f"即將派發 {len(self.ready_enu_waypoints)} 個真實 ENU 航點至 {gcs_ip}:{gcs_port}：\n\n"
+            f"即將派發 {len(self.ready_enu_waypoints)} 個真實 ENU 航點：\n\n"
             f"• 起點 WP1：E={first_wp[0]:.2f}m, N={first_wp[1]:.2f}m, Z={first_wp[2]:.1f}m\n"
             f"• 終點 WP{len(self.ready_enu_waypoints)}：E={last_wp[0]:.2f}m, N={last_wp[1]:.2f}m, Z={last_wp[2]:.1f}m\n\n"
             f"確認航點安全無誤並立即起飛？"
@@ -557,12 +665,51 @@ class VLAMissionUI(tk.Tk):
             sock.sendto(payload, (gcs_ip, gcs_port))
             time.sleep(0.05)
         sock.close()
-        self._set_status(f"🚀 已派發 {len(self.ready_enu_waypoints)} 個真實航點至 {gcs_ip}:{gcs_port}，無人機啟動起飛！")
+        self._set_status(f"🚀 已派發 {len(self.ready_enu_waypoints)} 個真實航點，無人機啟動起飛！")
 
     def _set_status(self, text):
         self.lbl_status.config(text=text)
 
+    def _launch_wsl_planner(self):
+        bridge_path = self.var_bridge_path.get().strip()
+        planner_dir = posixpath.dirname(bridge_path) or "~/python"
+        py_bin = self.var_wsl_python.get().strip() or "python3"
+        creation_flags = subprocess.CREATE_NEW_CONSOLE if sys.platform == "win32" else 0
+        # 使用 bash -ic 載入 ~/.bashrc 環境，若程式異常退出則保留視窗顯示錯誤訊息
+        wsl_cmd = f"cd {planner_dir} && {py_bin} planner_agent.py; echo '--- 程式已結束 ---'; read -p '按 Enter 關閉視窗...'"
+        self.proc_planner = subprocess.Popen(
+            ["wsl", "-e", "bash", "-ic", wsl_cmd],
+            creationflags=creation_flags
+        )
+    # 在 VLAMissionUI.__init__() 結尾加入：
+    self.px4_home_synced = False
+    threading.Thread(target=self._px4_home_listener, daemon=True).start()
 
+    # 在 VLAMissionUI 類別內新增以下兩個方法：
+    def _px4_home_listener(self):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("0.0.0.0", 5009))
+        while True:
+            try:
+                data, _ = sock.recvfrom(1024)
+                pkt = json.loads(data.decode("utf-8"))
+                if pkt.get("xy_global") and "ref_lat" in pkt and "ref_lon" in pkt:
+                    lat = float(pkt["ref_lat"])
+                    lon = float(pkt["ref_lon"])
+                    self.after(0, lambda la=lat, lo=lon: self._apply_px4_home(la, lo))
+            except Exception:
+                pass
+
+    def _apply_px4_home(self, lat, lon):
+        self.var_lat.set(round(lat, 7))
+        self.var_lon.set(round(lon, 7))
+        self.home_marker.set_position(lat, lon)
+        if not self.px4_home_synced:
+            self.px4_home_synced = True
+            self.map_widget.set_position(lat, lon)
+            self._set_status(f"🛰️ 已自動同步 PX4 真實 Home 座標: ({lat:.7f}, {lon:.7f})")
+    
 if __name__ == "__main__":
     app = VLAMissionUI()
     app.mainloop()
