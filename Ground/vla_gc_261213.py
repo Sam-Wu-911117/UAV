@@ -8,6 +8,9 @@ import math
 import csv
 import json
 import numpy as np
+import tkinter as tk
+from tkinter import messagebox
+
 
 # ==========================================
 # 1. 區間二型控制參數設定
@@ -16,7 +19,7 @@ OMEGA_ALT = np.array([[11.2683, 16.5707], [16.5707, 25.0074]], dtype=float)
 F1_ALT = np.array([-8.1979, -12.7244], dtype=float)
 SIGMA_ALT = 0.00
 AR_ALT = np.array([[0.0, 1.0], [-4.0, -4.0]], dtype=float)
-HOVER_THRUST = 0.52
+HOVER_THRUST = 0.62
 THRUST_SCALE = 0.045
 THR_MIN, THR_MAX = 0.10, 0.90
 
@@ -54,6 +57,7 @@ WP_ACCEPT_RADIUS = 0.5         # 航點到達判定半徑 (m)
 HOVER_BEFORE_TRAJ = 3.0        # 起飛到達高度後穩定懸停時間 (s)
 LANDING_SPEED = 0.5            # 降落速度 (m/s)
 MAX_ALT_LIMIT = 20.0           # 安全高度上限 (m)
+REQUIRE_HUMAN_CONFIRM = True   # True: 收到航點後彈出人工審核對話框；False: 直接自動起飛
 
 
 def receive_vla_waypoints_udp(listen_port=5007, home_x_in_img=0.0, home_y_in_img=0.0, takeoff_alt=7.0):
@@ -87,6 +91,38 @@ def receive_vla_waypoints_udp(listen_port=5007, home_x_in_img=0.0, home_y_in_img
     takeoff_alt = min(takeoff_alt, MAX_ALT_LIMIT)
     mission_yaw = None
     return takeoff_alt, mission_yaw, waypoints
+
+
+def confirm_vla_mission_dialog(takeoff_alt, waypoints):
+    """彈出置頂視窗對話框，供操作員審核 VLA 航點並確認是否起飛"""
+    # 計算總航程（含 Home -> WP1 -> ... -> WPn -> Home）
+    total_dist = 0.0
+    prev_x, prev_y = 0.0, 0.0
+    for _, dx, dy, _ in waypoints:
+        total_dist += math.hypot(dx - prev_x, dy - prev_y)
+        prev_x, prev_y = dx, dy
+    total_dist += math.hypot(prev_x, prev_y)
+    est_time_min = (total_dist / CRUISE_SPEED) / 60.0
+
+    first_wp = waypoints[0]
+    last_wp = waypoints[-1]
+
+    msg = (
+        f"已接收到機載端 VLA 自主規劃之太陽能板巡檢航點：\n\n"
+        f"• 航點總數：{len(waypoints)} 點\n"
+        f"• 起飛高度：{takeoff_alt:.1f} m\n"
+        f"• 起點 (WP #{first_wp[0]})：X={first_wp[1]:.2f} m, Y={first_wp[2]:.2f} m, Z={first_wp[3]:.1f} m\n"
+        f"• 終點 (WP #{last_wp[0]})：X={last_wp[1]:.2f} m, Y={last_wp[2]:.2f} m, Z={last_wp[3]:.1f} m\n"
+        f"• 預估總航程：{total_dist:.1f} m（約 {est_time_min:.1f} 分鐘）\n\n"
+        f"請確認航點圖無誤，是否核准無人機解鎖起飛執行任務？"
+    )
+
+    root = tk.Tk()
+    root.withdraw()                  # 隱藏空白主視窗
+    root.attributes("-topmost", True) # 強制對話框置頂於終端機與 QGC 之前
+    approved = messagebox.askyesno("VLA 航點人工審核確認 (HITL)", msg, parent=root)
+    root.destroy()
+    return approved
 
 
 # ==========================================
@@ -170,6 +206,13 @@ def main():
         home_y_in_img=HOME_Y_IN_IMG,
         takeoff_alt=TAKEOFF_ALT_M
     )
+    
+    if REQUIRE_HUMAN_CONFIRM:
+        print("[Ground Controller] 等待操作員於對話框進行人工審核確認...")
+        if not confirm_vla_mission_dialog(takeoff_alt, waypoints):
+            print("⛔ 操作員已取消本次任務，未發送任何起飛與控制指令。")
+            return
+        print("✅ 人工審核通過，準備啟動飛控迴圈並起飛！")
     print(f"[Ground Controller] 起飛高度: {takeoff_alt:.1f}m | 監聽狀態: Port {UDP_LISTEN_PORT} | 發送指令: Port {UDP_SEND_PORT}")
 
     sock_recv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
