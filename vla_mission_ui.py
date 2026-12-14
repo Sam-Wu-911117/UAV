@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+import base64
 import io
 import json
 import math
+import posixpath
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -13,21 +16,18 @@ import urllib.request
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
-import cv2
 import numpy as np
 from PIL import Image, ImageTk
 import speech_recognition as sr
+import sounddevice as sd
 import tkintermapview
-
-# 匯入現有 VLA 三階段規劃管線
-import vla_solar_planner as planner
 
 EARTH_RADIUS_M = 6378137.0
 TILE_SIZE = 256
 
 
 # ==========================================
-# 1. 地理投影與兩點相似變換（模擬／實機通用）
+# 1. 地理投影、兩點相似變換與機載端 TCP 通訊
 # ==========================================
 def latlon_to_tile_xy(lat, lon, zoom):
     lat_rad = math.radians(lat)
@@ -93,6 +93,47 @@ def pixels_to_enu(waypoints_uv, uv_a, enu_a, scale_m_per_px, delta_theta, alt_m)
     return enu_wps
 
 
+def is_tcp_open(host, port, timeout=1.0):
+    """檢查遠端 TCP 服務埠是否已開啟"""
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def request_onboard_planner(pi_ip, planner_port, img_path, instruction, alt_m):
+    """透過 TCP 將影像與指令傳送至機載端 planner_agent.py，取回像素航點與預覽圖"""
+    with open(img_path, "rb") as f:
+        img_b64 = base64.b64encode(f.read()).decode("utf-8")
+
+    req_data = json.dumps({
+        "instruction": instruction,
+        "altitude_m": alt_m,
+        "image_b64": img_b64
+    }).encode("utf-8")
+
+    with socket.create_connection((pi_ip, int(planner_port)), timeout=120) as sock:
+        sock.sendall(struct.pack("!I", len(req_data)) + req_data)
+
+        raw_len = bytearray()
+        while len(raw_len) < 4:
+            chunk = sock.recv(4 - len(raw_len))
+            if not chunk:
+                raise ConnectionError("機載端回傳長度中斷")
+            raw_len.extend(chunk)
+        resp_len = struct.unpack("!I", raw_len)[0]
+
+        buf = bytearray()
+        while len(buf) < resp_len:
+            chunk = sock.recv(resp_len - len(buf))
+            if not chunk:
+                raise ConnectionError("機載端回傳資料中斷")
+            buf.extend(chunk)
+
+        return json.loads(buf.decode("utf-8"))
+
+
 # ==========================================
 # 2. VLA 無人機巡檢操作介面 (GUI - 控制器端)
 # ==========================================
@@ -102,8 +143,11 @@ class VLAMissionUI(tk.Tk):
         self.title("UAV 太陽能板 VLA 自主巡檢地面站介面 (控制器端｜模擬／實機通用)")
         self.geometry("1280x820")
 
+        # 底層子程序與連線狀態
         self.proc_bridge = None
         self.proc_gc = None
+        self.proc_planner = None
+        self.is_connected = False
         self.protocol("WM_DELETE_WINDOW", self._on_closing)
 
         # 狀態資料
@@ -123,13 +167,14 @@ class VLAMissionUI(tk.Tk):
         left.pack(side=tk.LEFT, fill=tk.Y)
         left.pack_propagate(False)
 
-        # --- 區塊 1：雙向 IP、橋接程式與控制器啟停 ---
-        f_conn = ttk.LabelFrame(left, text="1. 雙向 IP、橋接與控制器啟停", padding=8)
+        # --- 區塊 1：系統連線設定（單一連線按鈕 ＋ 狀態燈） ---
+        f_conn = ttk.LabelFrame(left, text="1. 無人機系統連線設定", padding=8)
         f_conn.pack(fill=tk.X, pady=4)
 
         self.var_pi_ip = tk.StringVar(value="127.0.0.1")
         self.var_gcs_ip = tk.StringVar(value="127.0.0.1")
         self.var_gcs_port = tk.IntVar(value=5007)
+        self.var_planner_port = tk.IntVar(value=5008)
         self.var_alt = tk.DoubleVar(value=7.0)
         self.var_bridge_mode = tk.StringVar(value="wsl")
         self.var_ssh_user = tk.StringVar(value="jetson")
@@ -137,25 +182,23 @@ class VLAMissionUI(tk.Tk):
 
         self._add_row(f_conn, "機載/WSL IP (PI_IP):", self.var_pi_ip)
         self._add_row(f_conn, "控制器 IP (GCS_IP):", self.var_gcs_ip)
-        self._add_row(f_conn, "航點 UDP Port:", self.var_gcs_port)
         self._add_row(f_conn, "巡檢高度 (m):", self.var_alt)
 
         bm_frame = ttk.Frame(f_conn)
         bm_frame.pack(fill=tk.X, pady=2)
-        ttk.Label(bm_frame, text="橋接執行環境:", width=16).pack(side=tk.LEFT)
+        ttk.Label(bm_frame, text="執行環境:", width=16).pack(side=tk.LEFT)
         ttk.Radiobutton(bm_frame, text="WSL 模擬", variable=self.var_bridge_mode, value="wsl").pack(side=tk.LEFT)
-        ttk.Radiobutton(bm_frame, text="Jetson SSH", variable=self.var_bridge_mode, value="ssh").pack(side=tk.LEFT)
+        ttk.Radiobutton(bm_frame, text="Jetson 實機", variable=self.var_bridge_mode, value="ssh").pack(side=tk.LEFT)
 
-        self._add_row(f_conn, "橋接腳本路徑:", self.var_bridge_path)
+        self._add_row(f_conn, "機載腳本路徑:", self.var_bridge_path)
         self._add_row(f_conn, "SSH 帳號 (實機用):", self.var_ssh_user)
 
-        btn_proc = ttk.Frame(f_conn)
-        btn_proc.pack(fill=tk.X, pady=4)
-        self.btn_bridge = ttk.Button(btn_proc, text="▶ 啟動橋接 (delaypackage)", command=self._toggle_bridge)
-        self.btn_bridge.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=2)
-
-        self.btn_gc = ttk.Button(btn_proc, text="▶ 啟動控制器 (vla_gc)", command=self._toggle_gc)
-        self.btn_gc.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=2)
+        conn_bar = ttk.Frame(f_conn)
+        conn_bar.pack(fill=tk.X, pady=(6, 2))
+        self.btn_connect = ttk.Button(conn_bar, text="🔌 連線無人機系統", command=self._toggle_connect)
+        self.btn_connect.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 8))
+        self.lbl_conn_led = ttk.Label(conn_bar, text="🔴 未連線", foreground="#c0392b", font=("Microsoft JhengHei", 9, "bold"))
+        self.lbl_conn_led.pack(side=tk.RIGHT)
 
         # --- 區塊 2：影像來源選擇（地圖套件 / 本機圖片） ---
         f_src = ttk.LabelFrame(left, text="2. 場域影像來源", padding=8)
@@ -202,18 +245,21 @@ class VLAMissionUI(tk.Tk):
 
         ttk.Button(f_lang, text="🎤 語音輸入指令 (中文)", command=self._start_voice_input).pack(fill=tk.X, pady=2)
 
-        # --- 區塊 4：執行規劃與一鍵起飛 ---
-        f_act = ttk.LabelFrame(left, text="4. 規劃與人工審核放行 (HITL)", padding=8)
+        # --- 區塊 4：核心雙按鈕（規劃 ／ 起飛） ---
+        f_act = ttk.LabelFrame(left, text="4. 任務執行 (HITL)", padding=8)
         f_act.pack(fill=tk.X, pady=4)
 
-        self.btn_plan = ttk.Button(f_act, text="▶ 執行 VLA 航點規劃", command=self._start_vla_planning)
-        self.btn_plan.pack(fill=tk.X, pady=3)
+        act_row = ttk.Frame(f_act)
+        act_row.pack(fill=tk.X, pady=2)
 
-        self.btn_takeoff = ttk.Button(f_act, text="🚀 確認並一鍵起飛 (派發真實航點)", command=self._confirm_and_takeoff, state=tk.DISABLED)
-        self.btn_takeoff.pack(fill=tk.X, pady=3)
+        self.btn_plan = ttk.Button(act_row, text="▶ 規劃", command=self._start_vla_planning)
+        self.btn_plan.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 4), ipady=6)
+
+        self.btn_takeoff = ttk.Button(act_row, text="🚀 起飛", command=self._confirm_and_takeoff, state=tk.DISABLED)
+        self.btn_takeoff.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(4, 0), ipady=6)
 
         # 狀態日誌
-        self.lbl_status = ttk.Label(left, text="系統就緒。", wraplength=365, foreground="blue")
+        self.lbl_status = ttk.Label(left, text="請先點擊「🔌 連線無人機系統」，再進行規劃與起飛。", wraplength=365, foreground="blue")
         self.lbl_status.pack(fill=tk.X, pady=6)
 
         # 右側檢視區（分頁：互動地圖 / 圖片與航點預覽）
@@ -242,63 +288,76 @@ class VLAMissionUI(tk.Tk):
     def _add_row(self, parent, label_text, var):
         row = ttk.Frame(parent)
         row.pack(fill=tk.X, pady=2)
-        ttk.Label(row, text=label_text, width=22).pack(side=tk.LEFT)
+        ttk.Label(row, text=label_text, width=20).pack(side=tk.LEFT)
         ttk.Entry(row, textvariable=var).pack(side=tk.RIGHT, expand=True, fill=tk.X)
 
-    # --- 橋接程式與控制器啟停 ---
-    def _toggle_bridge(self):
-        if self.proc_bridge and self.proc_bridge.poll() is None:
-            self.proc_bridge.terminate()
-            self.proc_bridge = None
-            self.btn_bridge.config(text="▶ 啟動橋接 (delaypackage)")
-            self._set_status("⏹ 已停止 delaypackage 橋接程式。")
+    def _update_takeoff_state(self):
+        if self.is_connected and len(self.ready_enu_waypoints) > 0:
+            self.btn_takeoff.config(state=tk.NORMAL)
+        else:
+            self.btn_takeoff.config(state=tk.DISABLED)
+
+    # --- 單一連線／斷線控制（自動管理橋接、控制器與機載 Planner） ---
+    def _toggle_connect(self):
+        if self.is_connected:
+            self._disconnect_all()
             return
 
         gcs_ip = self.var_gcs_ip.get().strip()
         pi_ip = self.var_pi_ip.get().strip()
-        script_path = self.var_bridge_path.get().strip()
-        remote_cmd = (
-            f"source /opt/ros/humble/setup.bash && "
-            f"source ~/ros2_ws/install/setup.bash 2>/dev/null || true; "
-            f"python3 {script_path} --gcs-ip {gcs_ip}"
-        )
-
-        if self.var_bridge_mode.get() == "wsl":
-            cmd = ["wsl", "-e", "bash", "-lc", remote_cmd]
-        else:
-            ssh_user = self.var_ssh_user.get().strip()
-            cmd = ["ssh", f"{ssh_user}@{pi_ip}", remote_cmd]
+        planner_port = int(self.var_planner_port.get())
+        bridge_path = self.var_bridge_path.get().strip()
+        planner_dir = posixpath.dirname(bridge_path) or "~/python"
+        mode = self.var_bridge_mode.get()
+        creation_flags = subprocess.CREATE_NEW_CONSOLE if sys.platform == "win32" else 0
 
         try:
-            creation_flags = subprocess.CREATE_NEW_CONSOLE if sys.platform == "win32" else 0
-            self.proc_bridge = subprocess.Popen(cmd, creationflags=creation_flags)
-            self.btn_bridge.config(text="⏹ 停止橋接")
-            self._set_status(f"✅ 已啟動橋接程式 ({self.var_bridge_mode.get().upper()}) -> GCS {gcs_ip}")
+            # 1. 啟動機載端橋接 (delaypackage_261213.py)
+            bridge_cmd_str = (
+                f"source /opt/ros/humble/setup.bash && "
+                f"source ~/ros2_ws/install/setup.bash 2>/dev/null || true; "
+                f"python3 {bridge_path} --gcs-ip {gcs_ip}"
+            )
+            if mode == "wsl":
+                cmd_bridge = ["wsl", "-e", "bash", "-lc", bridge_cmd_str]
+            else:
+                ssh_user = self.var_ssh_user.get().strip()
+                cmd_bridge = ["ssh", f"{ssh_user}@{pi_ip}", bridge_cmd_str]
+            self.proc_bridge = subprocess.Popen(cmd_bridge, creationflags=creation_flags)
+
+            # 2. 啟動地面站控制器 (vla_gc_261213_2.py)
+            cmd_gc = [sys.executable, "vla_gc_261213_2.py", "--pi-ip", pi_ip, "--no-confirm"]
+            self.proc_gc = subprocess.Popen(cmd_gc, creationflags=creation_flags)
+
+            # 3. 若機載端 Planner (Port 5008) 尚未啟動且為 WSL 模式，背景自動喚醒
+            if mode == "wsl" and not is_tcp_open(pi_ip, planner_port, timeout=0.6):
+                cmd_planner = ["wsl", "-e", "bash", "-lc", f"cd {planner_dir} && python3 planner_agent.py"]
+                self.proc_planner = subprocess.Popen(cmd_planner, creationflags=creation_flags)
+
+            self.is_connected = True
+            self.btn_connect.config(text="⏹ 斷開連線")
+            self.lbl_conn_led.config(text="🟢 已連線", foreground="#27ae60")
+            self._update_takeoff_state()
+            self._set_status(f"✅ 系統已連線 ({mode.upper()})｜機載 {pi_ip} <-> 地面 {gcs_ip}")
         except Exception as e:
-            messagebox.showerror("橋接啟動失敗", str(e))
+            self._disconnect_all()
+            messagebox.showerror("連線失敗", str(e))
 
-    def _toggle_gc(self):
-        if self.proc_gc and self.proc_gc.poll() is None:
-            self.proc_gc.terminate()
-            self.proc_gc = None
-            self.btn_gc.config(text="▶ 啟動控制器 (vla_gc)")
-            self._set_status("⏹ 已停止地面站控制器。")
-            return
-
-        pi_ip = self.var_pi_ip.get().strip()
-        cmd = [sys.executable, "vla_gc_261213_2.py", "--pi-ip", pi_ip, "--no-confirm"]
-        try:
-            creation_flags = subprocess.CREATE_NEW_CONSOLE if sys.platform == "win32" else 0
-            self.proc_gc = subprocess.Popen(cmd, creationflags=creation_flags)
-            self.btn_gc.config(text="⏹ 停止控制器")
-            self._set_status(f"✅ 已啟動地面站控制器 -> PI/WSL {pi_ip}")
-        except Exception as e:
-            messagebox.showerror("控制器啟動失敗", str(e))
-
-    def _on_closing(self):
-        for p in (self.proc_gc, self.proc_bridge):
+    def _disconnect_all(self):
+        for p in (self.proc_gc, self.proc_bridge, self.proc_planner):
             if p and p.poll() is None:
                 p.terminate()
+        self.proc_gc = None
+        self.proc_bridge = None
+        self.proc_planner = None
+        self.is_connected = False
+        self.btn_connect.config(text="🔌 連線無人機系統")
+        self.lbl_conn_led.config(text="🔴 未連線", foreground="#c0392b")
+        self._update_takeoff_state()
+        self._set_status("⏹ 已斷開連線，所有底層服務已停止。")
+
+    def _on_closing(self):
+        self._disconnect_all()
         self.destroy()
 
     # --- 影像來源與參考點 ---
@@ -376,13 +435,16 @@ class VLAMissionUI(tk.Tk):
     def _voice_worker(self):
         recognizer = sr.Recognizer()
         try:
-            with sr.Microphone() as source:
-                recognizer.adjust_for_ambient_noise(source, duration=0.5)
-                audio = recognizer.listen(source, timeout=6, phrase_time_limit=10)
+            fs = 16000
+            duration = 5  # 錄音秒數
+            recording = sd.rec(int(duration * fs), samplerate=fs, channels=1, dtype="int16")
+            sd.wait()
+            audio = sr.AudioData(recording.tobytes(), fs, 2)
             text = recognizer.recognize_google(audio, language="zh-TW")
-            self.after(0, lambda: self._apply_voice_text(text))
+            self.after(0, lambda t=text: self._apply_voice_text(t))
         except Exception as e:
-            self.after(0, lambda: self._set_status(f"語音辨識失敗: {e}"))
+            err_msg = str(e)
+            self.after(0, lambda m=err_msg: self._set_status(f"語音辨識失敗: {m}"))
 
     def _apply_voice_text(self, text):
         self.txt_inst.delete("1.0", tk.END)
@@ -393,7 +455,7 @@ class VLAMissionUI(tk.Tk):
     def _start_vla_planning(self):
         self.btn_plan.config(state=tk.DISABLED)
         self.btn_takeoff.config(state=tk.DISABLED)
-        self._set_status("⏳ 正在擷取影像並執行 VLA 三階段航點規劃...")
+        self._set_status("⏳ 正在擷取影像並觸發機載端 VLA 航點規劃...")
         threading.Thread(target=self._vla_worker, daemon=True).start()
 
     def _vla_worker(self):
@@ -417,68 +479,64 @@ class VLAMissionUI(tk.Tk):
                 enu_b = (self.var_b_east.get(), self.var_b_north.get())
                 scale_m_per_px, delta_theta = compute_2pt_transform(self.ref_uv_a, self.ref_uv_b, enu_a, enu_b)
 
-            planner.INSPECTION_ALTITUDE_M = alt_m
-            cfg = planner.run_stage1_vlm(img_path, instruction)
-            img, _, rows_info = planner.run_stage2_geometry(img_path)
-            waypoints_uv, _, seg_types = planner.run_stage3_boustrophedon(rows_info, cfg, auto_send=False)
+            # 若機載端 Port 5008 尚未就緒且為 WSL 模式，自動喚醒並等待最多 10 秒
+            pi_ip = self.var_pi_ip.get().strip()
+            planner_port = int(self.var_planner_port.get())
+            if self.var_bridge_mode.get() == "wsl" and not is_tcp_open(pi_ip, planner_port, timeout=0.6):
+                bridge_path = self.var_bridge_path.get().strip()
+                planner_dir = posixpath.dirname(bridge_path) or "~/python"
+                creation_flags = subprocess.CREATE_NEW_CONSOLE if sys.platform == "win32" else 0
+                if self.proc_planner is None or self.proc_planner.poll() is not None:
+                    self.proc_planner = subprocess.Popen(
+                        ["wsl", "-e", "bash", "-lc", f"cd {planner_dir} && python3 planner_agent.py"],
+                        creationflags=creation_flags
+                    )
+                for _ in range(20):
+                    if is_tcp_open(pi_ip, planner_port, timeout=0.5):
+                        break
+                    time.sleep(0.5)
 
+            # 透過 TCP Port 5008 遠端觸發機載端 planner_agent.py 執行 VLA 規劃
+            resp = request_onboard_planner(pi_ip, planner_port, img_path, instruction, alt_m)
+            if resp.get("status") != "ok":
+                raise RuntimeError(resp.get("message", "機載端規劃失敗"))
+
+            waypoints_uv = [np.array(pt, dtype=int) for pt in resp["waypoints_uv"]]
+
+            # 地面端依衛星圖比例尺或兩點校正，換算真實相對 Home 之 ENU 公尺航點
             enu_wps = pixels_to_enu(waypoints_uv, uv_a, enu_a, scale_m_per_px, delta_theta, alt_m)
             self.ready_enu_waypoints = enu_wps
             np.savetxt("pv_boustrophedon_waypoints.csv", np.array(enu_wps), delimiter=",", header="X_m,Y_m,Z_m", comments="")
 
-            vis = self._draw_waypoints(img, waypoints_uv, seg_types, rows_info, uv_a)
+            # 儲存機載端回傳的預覽軌跡圖供地面端人工審核
             out_img = "vla_waypoint_result.png"
-            cv2.imwrite(out_img, vis)
+            with open(out_img, "wb") as f:
+                f.write(base64.b64decode(resp["vis_png_b64"]))
 
             self.after(0, lambda: self._on_plan_success(out_img, len(enu_wps), scale_m_per_px))
         except Exception as e:
-            self.after(0, lambda: self._on_plan_error(str(e)))
-
-    def _draw_waypoints(self, img, waypoints_uv, seg_types, rows_info, uv_home):
-        img_h, img_w, _ = img.shape
-        scale = max(img_w, img_h) / 1000.0
-        line_w = max(2, int(2 * scale))
-        dot_r = max(5, int(10 * scale))
-        font_s = max(0.5, 0.7 * scale)
-        text_w = max(1, int(2 * scale))
-        vis = img.copy()
-
-        for k in range(len(waypoints_uv) - 1):
-            color = (0, 255, 255) if seg_types[k] == "scan" else (0, 60, 255)
-            if seg_types[k] == "scan":
-                cv2.arrowedLine(vis, tuple(waypoints_uv[k]), tuple(waypoints_uv[k + 1]), color, line_w, tipLength=0.04)
-            else:
-                cv2.line(vis, tuple(waypoints_uv[k]), tuple(waypoints_uv[k + 1]), color, line_w, cv2.LINE_AA)
-
-        for idx, pt in enumerate(waypoints_uv, start=1):
-            cv2.circle(vis, tuple(pt), max(5, dot_r // 2), (0, 0, 0), -1, cv2.LINE_AA)
-            cv2.circle(vis, tuple(pt), max(3, dot_r // 2 - 2), (0, 255, 0), -1, cv2.LINE_AA)
-            pos = tuple(pt + np.array([6, -6]))
-            cv2.putText(vis, str(idx), pos, cv2.FONT_HERSHEY_SIMPLEX, font_s * 0.85, (0, 0, 0), text_w + 3, cv2.LINE_AA)
-            cv2.putText(vis, str(idx), pos, cv2.FONT_HERSHEY_SIMPLEX, font_s * 0.85, (255, 255, 255), text_w, cv2.LINE_AA)
-
-        hx, hy = int(uv_home[0]), int(uv_home[1])
-        cv2.circle(vis, (hx, hy), dot_r, (255, 180, 0), -1)
-        cv2.putText(vis, "HOME", (hx + 10, hy), cv2.FONT_HERSHEY_SIMPLEX, font_s, (255, 220, 0), text_w)
-        cv2.circle(vis, tuple(waypoints_uv[0]), dot_r, (0, 255, 0), -1)
-        cv2.circle(vis, tuple(waypoints_uv[-1]), dot_r, (0, 0, 255), -1)
-        return vis
+            err_msg = str(e)
+            self.after(0, lambda m=err_msg: self._on_plan_error(m))
 
     def _on_plan_success(self, out_img, wp_count, m_per_px):
         self._show_image_on_canvas(out_img)
         self.notebook.select(self.tab_preview)
         self.btn_plan.config(state=tk.NORMAL)
-        self.btn_takeoff.config(state=tk.NORMAL)
-        self._set_status(f"✅ 規劃完成！共 {wp_count} 個真實 ENU 航點（解析度 {m_per_px:.4f} m/px）。請審核圖片後按一鍵起飛。")
+        self._update_takeoff_state()
+        if self.is_connected:
+            self._set_status(f"✅ 規劃完成！共 {wp_count} 個真實 ENU 航點（{m_per_px:.4f} m/px）。請審核圖片後按「🚀 起飛」。")
+        else:
+            self._set_status(f"✅ 規劃完成（{wp_count} 點），請點擊「🔌 連線無人機系統」後即可起飛。")
 
     def _on_plan_error(self, err_msg):
         self.btn_plan.config(state=tk.NORMAL)
+        self._update_takeoff_state()
         self._set_status(f"❌ 規劃失敗：{err_msg}")
         messagebox.showerror("規劃錯誤", err_msg)
 
     # --- 確認並一鍵起飛（派發 UDP Port 5007 至 vla_gc_261213_2.py） ---
     def _confirm_and_takeoff(self):
-        if not self.ready_enu_waypoints:
+        if not self.is_connected or not self.ready_enu_waypoints:
             return
         gcs_ip = self.var_gcs_ip.get().strip()
         gcs_port = int(self.var_gcs_port.get())
