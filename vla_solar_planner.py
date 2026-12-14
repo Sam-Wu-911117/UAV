@@ -26,7 +26,7 @@ plt.rcParams['axes.unicode_minus'] = False
 # 0. 全域參數與任務指令設定
 # ==========================================
 MODEL_ID = "HuggingFaceTB/SmolVLM2-256M-Video-Instruct"
-IMAGE_PATH = "PV_panel.png"  # 測試衛星圖時改為 "sat_PV_panel.jpg"
+IMAGE_PATH = "sat_PV_panel.png"  # 測試衛星圖時改為 "sat_PV_panel.jpg"
 IMG_WIDTH_M = 45.0           # 保底尺度參數（僅在 FFT 無法偵測週期時作為備援）
 IMG_HEIGHT_M = 19.0
 INSPECTION_ALTITUDE_M = 7.0
@@ -293,7 +293,7 @@ def run_stage2_geometry(image_path):
     if dir_perp[0] + dir_perp[1] < 0:
         dir_perp = -dir_perp
 
-    # 3. 1D FFT 自適應排距量測 ＋ 平行掃描線切分（不限圖片視野大小）
+    # 3. 1D FFT 自適應排距 ＋ 1D 亮度峰值鎖定（精準對齊每一排太陽能板中心）
     proj_perp = all_pts_uv @ dir_perp
     proj_para_all = all_pts_uv @ dir_para
     min_perp, max_perp = float(np.min(proj_perp)), float(np.max(proj_perp))
@@ -306,25 +306,67 @@ def run_stage2_geometry(image_path):
     if best_row_means is not None and len(best_row_means) >= 16:
         sig = best_row_means - np.mean(best_row_means)
         sig = sig * np.hanning(len(sig))
-        fft_mag = np.abs(np.fft.rfft(sig))
-        freqs = np.fft.rfftfreq(len(sig), d=1.0)
+        n_fft = max(4096, len(sig) * 8)
+        fft_mag = np.abs(np.fft.rfft(sig, n=n_fft))
+        freqs = np.fft.rfftfreq(n_fft, d=1.0)
 
-        min_period = max(8.0, perp_span / 25.0)
+        min_period = max(12.0, perp_span / 14.0)
         max_period = max(min_period + 1.0, perp_span / 3.0)
         periods = 1.0 / np.where(freqs > 0, freqs, 1e-9)
         valid_f = (freqs > 0) & (periods >= min_period) & (periods <= max_period)
 
         if np.any(valid_f):
-            peak_f = freqs[valid_f][int(np.argmax(fft_mag[valid_f]))]
+            valid_indices = np.where(valid_f)[0]
+            best_idx = valid_indices[int(np.argmax(fft_mag[valid_indices]))]
+            peak_f = freqs[best_idx]
+            peak_mag = fft_mag[best_idx]
+
+            half_f = peak_f / 2.0
+            half_idx = int(np.argmin(np.abs(freqs - half_f)))
+            if valid_f[half_idx] and fft_mag[half_idx] >= peak_mag * 0.50:
+                peak_f = freqs[half_idx]
+
             step_px = float(1.0 / peak_f)
             print(f"[Stage 2] 1D FFT 自動量測太陽能板排距: {step_px:.1f} px (預估約 {perp_span / step_px:.1f} 排)")
+
+    # 建立沿 dir_perp 的 1D 亮度剖面（1 像素一格），直接找尋每一排的亮面波峰中心
+    n_bins = max(16, int(np.ceil(perp_span)) + 1)
+    bin_idx = np.clip((proj_perp - min_perp).astype(int), 0, n_bins - 1)
+    gray_vals = gray_f[all_pts_vu[:, 0], all_pts_vu[:, 1]]
+    bin_counts = np.bincount(bin_idx, minlength=n_bins)
+    bin_sums = np.bincount(bin_idx, weights=gray_vals, minlength=n_bins)
+    profile = np.divide(bin_sums, bin_counts, out=np.zeros(n_bins, dtype=np.float32), where=bin_counts > 0)
+
+    # 平滑濾除單片太陽能板格線雜訊，保留整排亮面波峰
+    k_smooth = max(3, int(step_px * 0.35) | 1)
+    kernel = np.ones(k_smooth, dtype=np.float32) / k_smooth
+    smooth_prof = np.convolve(profile, kernel, mode="same")
+
+    # 擷取局部最大值並以 min_dist = step_px * 0.70 執行非極大值抑制 (NMS)
+    is_peak = np.zeros(n_bins, dtype=bool)
+    is_peak[1:-1] = (smooth_prof[1:-1] >= smooth_prof[:-2]) & (smooth_prof[1:-1] > smooth_prof[2:]) & (bin_counts[1:-1] > 10)
+    cand_peaks = np.where(is_peak)[0]
+    cand_peaks = cand_peaks[np.argsort(smooth_prof[cand_peaks])[::-1]]  # 依亮度由高至低排序
+
+    min_dist = step_px * 0.70
+    selected_peaks = []
+    for p in cand_peaks:
+        if all(abs(p - sp) >= min_dist for sp in selected_peaks):
+            selected_peaks.append(p)
+    selected_peaks.sort()
+
+    # 若峰值偵測不足（極度模糊影像），自動回退至等距切分
+    if len(selected_peaks) >= 2:
+        p_vals = [min_perp + float(p) for p in selected_peaks]
+    else:
+        p_vals = list(np.arange(min_perp + step_px * 0.5, max_perp, step_px))
 
     max_gap_px = max(15.0, para_span * 0.18)
     min_row_len_px = max(12.0, para_span * 0.08)
 
     rows_info = []
-    for p_val in np.arange(min_perp + step_px * 0.5, max_perp, step_px):
-        slice_pts = all_pts_uv[np.abs(proj_perp - p_val) <= (step_px * 0.45)]
+    for p_val in p_vals:
+        slice_pts = all_pts_uv[np.abs(proj_perp - p_val) <= (step_px * 0.35)]
         if len(slice_pts) < 15:
             continue
 
@@ -362,7 +404,7 @@ def run_stage2_geometry(image_path):
 # ==========================================
 # Stage 3: 類牛耕法動態排序 ＋ 貼邊直線切角轉彎（地面站風格）
 # ==========================================
-def run_stage3_boustrophedon(rows_info, config):
+def run_stage3_boustrophedon(rows_info, config, auto_send=False):
     start_corner = config.get("inspection_start", "upper_left").lower()
 
     reverse_rows = start_corner in ["lower_right", "lower_left"]
@@ -396,13 +438,14 @@ def run_stage3_boustrophedon(rows_info, config):
     np.savetxt("pv_boustrophedon_waypoints.csv", wp_array, delimiter=",", header="X_m,Y_m,Z_m", comments="")
     print(f"[Stage 3] 依起點 '{start_corner}' 生成 {len(wp_array)} 個貼邊航點，已儲存至 pv_boustrophedon_waypoints.csv")
 
-    wp_payload = json.dumps({"waypoints": wp_array.tolist()}).encode("utf-8")
-    sock_wp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    for _ in range(3):
-        sock_wp.sendto(wp_payload, (GCS_IP, GCS_WP_PORT))
-        time.sleep(0.05)
-    sock_wp.close()
-    print(f"[Stage 3] 已將 {len(wp_array)} 個航點透過 UDP 傳送至地面站 {GCS_IP}:{GCS_WP_PORT}")
+    if auto_send:
+        wp_payload = json.dumps({"waypoints": wp_array.tolist()}).encode("utf-8")
+        sock_wp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        for _ in range(3):
+            sock_wp.sendto(wp_payload, (GCS_IP, GCS_WP_PORT))
+            time.sleep(0.05)
+        sock_wp.close()
+        print(f"[Stage 3] 已將 {len(wp_array)} 個航點透過 UDP 傳送至地面站 {GCS_IP}:{GCS_WP_PORT}")
 
     return waypoints_uv, wp_array, segment_types
 

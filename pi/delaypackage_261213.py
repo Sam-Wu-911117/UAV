@@ -14,6 +14,7 @@ import time
 import math
 import random
 from collections import deque
+import argparse
 
 from px4_msgs.msg import (
     VehicleLocalPosition,
@@ -350,7 +351,14 @@ class PX4DDS_UDP_Offboard_Attitude(Node):
 
 
 def main(args=None):
-    rclpy.init(args=args)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--gcs-ip", type=str, default=WINDOWS_IP, help="Windows 地面站 IP")
+    cli_args, ros_args = parser.parse_known_args()
+
+    global WINDOWS_IP
+    WINDOWS_IP = cli_args.gcs_ip
+
+    rclpy.init(args=ros_args)
     node = PX4DDS_UDP_Offboard_Attitude()
     try:
         rclpy.spin(node)

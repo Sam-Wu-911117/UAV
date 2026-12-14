@@ -10,6 +10,7 @@ import json
 import numpy as np
 import tkinter as tk
 from tkinter import messagebox
+import argparse
 
 
 # ==========================================
@@ -196,9 +197,21 @@ class Fuzzy_ETM_Core:
 # 4. 主程式 (VLA UDP Waypoints 巡檢模式)
 # ==========================================
 def main():
-    PI_IP = input("請輸入樹莓派/Jetson IP (本地模擬請輸入 127.0.0.1): ").strip()
-    if not PI_IP:
-        PI_IP = "127.0.0.1"
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--pi-ip", type=str, default=None, help="樹莓派/Jetson/WSL IP")
+    parser.add_argument("--no-confirm", action="store_true", help="由 UI 審核時略過重複對話框")
+    args = parser.parse_args()
+
+    if args.pi_ip:
+        PI_IP = args.pi_ip.strip()
+    else:
+        PI_IP = input("請輸入樹莓派/Jetson IP (本地模擬請輸入 127.0.0.1): ").strip()
+        if not PI_IP:
+            PI_IP = "127.0.0.1"
+
+    global REQUIRE_HUMAN_CONFIRM
+    if args.no_confirm:
+        REQUIRE_HUMAN_CONFIRM = False
 
     takeoff_alt, mission_yaw, waypoints = receive_vla_waypoints_udp(
         listen_port=UDP_WP_LISTEN_PORT,
