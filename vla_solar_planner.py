@@ -33,7 +33,7 @@ INSPECTION_ALTITUDE_M = 7.0
 SWATH_WIDTH_M = 2.5          # 保底掃描行距（公尺）
 TURN_MARGIN_M = 0.0          # 巡檢端點向外延伸的轉彎緩衝距離（公尺）
 
-USER_INSTRUCTION = "規劃巡檢路線高度為7m，類牛耕法，起點由地圖取得。"
+USER_INSTRUCTION = "規劃巡檢路線高度為7m，類牛耕法，從左上角開始。"
 
 
 def pixel_to_metric(pt_uv, w, h):
@@ -147,24 +147,11 @@ JSON:"""
     config["pattern"] = "boustrophedon"
     config["altitude_m"] = extract_altitude_from_instruction(instruction, INSPECTION_ALTITUDE_M)
 
-    # 依明確指令校準起終點；若指定由地圖取得則設為 from_map
-    inst_lower = instruction.lower()
-    if re.search(r"(起點由地圖|地圖起點|from_map)", inst_lower):
-        config["inspection_start"] = "from_map"
-    elif re.search(r"(從右下|右下角開始|from\s+lower_right)", inst_lower):
-        config["inspection_start"] = "lower_right"
-        config["inspection_end"] = "upper_left"
-    elif re.search(r"(從右上|右上角開始|from\s+upper_right)", inst_lower):
-        config["inspection_start"] = "upper_right"
-        config["inspection_end"] = "lower_left"
-    elif re.search(r"(從左下|左下角開始|from\s+lower_left)", inst_lower):
-        config["inspection_start"] = "lower_left"
-        config["inspection_end"] = "upper_right"
-    elif re.search(r"(從左上|左上角開始|from\s+upper_left)", inst_lower):
-        config["inspection_start"] = "upper_left"
-        config["inspection_end"] = "lower_right"
-    else:
-        config.setdefault("inspection_start", "from_map")
+    # 強制鎖定類牛耕法、左上角起點與動態解析高度
+    config["pattern"] = "boustrophedon"
+    config["inspection_start"] = "upper_left"
+    config["inspection_end"] = "lower_right"
+    config["altitude_m"] = extract_altitude_from_instruction(instruction, INSPECTION_ALTITUDE_M)
 
     with open("mission_config.json", "w", encoding="utf-8") as f:
         json.dump(config, f, indent=2, ensure_ascii=False)
@@ -410,45 +397,25 @@ def run_stage2_geometry(image_path):
 
 
 # ==========================================
-# Stage 3: 類牛耕法動態排序（支援地圖起飛點自動選起點＋動態高度）
+# Stage 3: 類牛耕法（固定左上角起點＋動態高度）
 # ==========================================
 def run_stage3_boustrophedon(rows_info, config, auto_send=False, home_uv=None, altitude_m=None):
     if not rows_info:
         raise ValueError("[Stage 3 錯誤] 無可用巡檢排線。")
 
     alt_m = float(altitude_m if altitude_m is not None else config.get("altitude_m", INSPECTION_ALTITUDE_M))
-    start_corner = str(config.get("inspection_start", "from_map")).lower()
 
-    # 先依 perp_order 由小到大排序（0 為頂排，-1 為底排）
+    # 依 perp_order 由小到大排序（0 為頂排），固定從左上角開始掃描
     rows_info.sort(key=lambda r: r["perp_order"])
-
-    if home_uv is not None:
-        # 依地圖起飛點 (home_u, home_v) 自動比對陣列四個角落，選取最近端點為起點
-        h_pt = np.array(home_uv, dtype=np.float32)
-        candidates = [
-            (False, False, np.linalg.norm(rows_info[0]["start_uv"] - h_pt)),   # 頂排左端
-            (False, True,  np.linalg.norm(rows_info[0]["end_uv"] - h_pt)),     # 頂排右端
-            (True,  False, np.linalg.norm(rows_info[-1]["start_uv"] - h_pt)),  # 底排左端
-            (True,  True,  np.linalg.norm(rows_info[-1]["end_uv"] - h_pt)),    # 底排右端
-        ]
-        reverse_rows, start_from_right, _ = min(candidates, key=lambda x: x[2])
-        start_desc = f"from_map(reverse={reverse_rows}, right={start_from_right})"
-    else:
-        if start_corner == "from_map":
-            start_corner = "lower_right"
-        reverse_rows = start_corner in ["lower_right", "lower_left"]
-        start_from_right = start_corner in ["upper_right", "lower_right"]
-        start_desc = start_corner
-
-    if reverse_rows:
-        rows_info.reverse()
+    start_desc = "upper_left"
 
     waypoints_m = []
     waypoints_uv = []
     segment_types = []
 
     for idx, r in enumerate(rows_info):
-        go_right_to_left = (idx % 2 == 1) if not start_from_right else (idx % 2 == 0)
+        # 第 0 排（偶數排）由左到右，第 1 排（奇數排）由右到左
+        go_right_to_left = (idx % 2 == 1)
         if not go_right_to_left:
             p1_m, p2_m = r["start_m"].copy(), r["end_m"].copy()
             p1_uv, p2_uv = r["start_uv"].astype(int), r["end_uv"].astype(int)
@@ -480,7 +447,6 @@ def run_stage3_boustrophedon(rows_info, config, auto_send=False, home_uv=None, a
         print(f"[Stage 3] 已將 {len(wp_array)} 個航點透過 UDP 傳送至地面站 {GCS_IP}:{GCS_WP_PORT}")
 
     return waypoints_uv, wp_array, segment_types
-
 
 # ==========================================
 # 主程式執行與視覺化（跨解析度自適應縮放）
