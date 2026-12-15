@@ -330,7 +330,8 @@ def run_stage2_geometry(image_path):
     kernel = np.ones(k_smooth, dtype=np.float32) / k_smooth
     smooth_prof = np.convolve(profile, kernel, mode="same")
 
-    min_bin_count = max(35, int(np.max(bin_counts) * 0.35))
+    # 放寬邊緣短排門檻（保留左上角第 1 排與右下角第 7 排，屋頂雜訊已由 Otsu＋開運算濾除）
+    min_bin_count = max(18, int(np.max(bin_counts) * 0.12))
     is_peak = np.zeros(n_bins, dtype=bool)
     is_peak[1:-1] = (
         (smooth_prof[1:-1] >= smooth_prof[:-2])
@@ -384,15 +385,15 @@ def run_stage2_geometry(image_path):
             "pos_score": pos_score,
         })
 
-    # 雙重相對門檻過濾：剔除屋頂邊緣短線與低語意信心雜訊排
+    # 僅過濾極短雜訊（<16% 最大排長），完整保留頭尾較短的太陽能板排
     rows_info = []
     if raw_rows:
         max_len = max(r["row_len"] for r in raw_rows)
         max_pos = max(r["pos_score"] for r in raw_rows)
         for r in raw_rows:
-            if r["row_len"] < max_len * 0.55:
+            if r["row_len"] < max_len * 0.16:
                 continue
-            if r["pos_score"] < max_pos * 0.78:
+            if r["pos_score"] < max_pos * 0.55:
                 continue
             rows_info.append({
                 "perp_order": r["perp_order"],
@@ -402,14 +403,16 @@ def run_stage2_geometry(image_path):
                 "end_m": pixel_to_metric(r["end_uv"], img_w, img_h),
             })
 
-    # 緊密裁切框 (x1, y1, x2, y2)，僅框住太陽能板陣列本體供網頁放大顯示
+    # 改以「整個太陽能板遮罩 all_pts_uv」計算裁切框，確保右側與邊角完全不被切掉
     if rows_info:
         all_end_pts = np.vstack([r["start_uv"] for r in rows_info] + [r["end_uv"] for r in rows_info])
-        pad = int(max(20, step_px * 0.45))
-        x1 = max(0, int(np.min(all_end_pts[:, 0])) - pad)
-        y1 = max(0, int(np.min(all_end_pts[:, 1])) - pad)
-        x2 = min(img_w, int(np.max(all_end_pts[:, 0])) + pad)
-        y2 = min(img_h, int(np.max(all_end_pts[:, 1])) + pad)
+        bound_pts = np.vstack([all_pts_uv, all_end_pts])
+        pad_x = int(max(30, step_px * 0.55))
+        pad_y = int(max(24, step_px * 0.45))
+        x1 = max(0, int(np.min(bound_pts[:, 0])) - pad_x)
+        y1 = max(0, int(np.min(bound_pts[:, 1])) - pad_y)
+        x2 = min(img_w, int(np.max(bound_pts[:, 0])) + pad_x)
+        y2 = min(img_h, int(np.max(bound_pts[:, 1])) + pad_y)
         crop_box = (x1, y1, x2, y2)
     else:
         crop_box = (0, 0, img_w, img_h)

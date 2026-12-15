@@ -696,7 +696,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .divider { height: 1px; background: var(--border); }
 
   /* 右側上下雙全寬視窗 */
-  .main-area { display: grid; grid-template-rows: 42% 1fr; gap: 10px; min-width: 0; min-height: 0; }
+  .main-area { display: grid; grid-template-rows: 1fr 1fr; gap: 10px; min-width: 0; min-height: 0; }
   .pane {
     display: flex; flex-direction: column;
     background: var(--panel); border: 1px solid var(--border);
@@ -849,7 +849,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   function resetResultView() {
     if (!resultImg.naturalWidth) return;
     const vw = viewport.clientWidth || 600, vh = viewport.clientHeight || 360;
-    baseScale = Math.min(vw / resultImg.naturalWidth, vh / resultImg.naturalHeight) * 0.96;
+    baseScale = Math.min(vw / resultImg.naturalWidth, vh / resultImg.naturalHeight) * 0.98;
     zoomFactor = 1.0;
     panX = (vw - resultImg.naturalWidth * baseScale) / 2;
     panY = (vh - resultImg.naturalHeight * baseScale) / 2;
