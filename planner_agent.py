@@ -3,7 +3,6 @@
 
 import base64
 import json
-import os
 import socket
 import struct
 import cv2
@@ -43,7 +42,6 @@ def handle_client(conn):
         img, _, rows_info, crop_box = planner.run_stage2_geometry(in_path)
         waypoints_uv, _, seg_types = planner.run_stage3_boustrophedon(rows_info, cfg, auto_send=False)
 
-        # 裁切空拍圖與高對比粗線條結果圖
         x1, y1, x2, y2 = crop_box
         cropped_aerial = img[y1:y2, x1:x2]
         vis = planner.draw_waypoint_visualization(img, waypoints_uv, seg_types, crop_box=crop_box)
