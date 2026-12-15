@@ -209,14 +209,14 @@ def run_stage2_geometry(image_path):
     neg_map = cv2.resize(np.max(probs[1:], axis=0), (img_w, img_h), interpolation=cv2.INTER_LINEAR)
     print(f"[Stage 2] 太陽能板最高語意分數: {pos_map.max():.3f} | 負向最高分數: {neg_map.max():.3f}")
 
-    combined_mask = ((pos_map > neg_map) & (pos_map > 0.25)).astype(np.uint8) * 255
+    combined_mask = ((pos_map > neg_map) & (pos_map > 0.38)).astype(np.uint8) * 255
     if np.sum(combined_mask > 0) < img_area * 0.01:
-        rel_thresh = max(0.10, float(np.percentile(pos_map, 75)))
+        rel_thresh = max(0.15, float(np.percentile(pos_map, 80)))
         combined_mask = ((pos_map > neg_map) & (pos_map >= rel_thresh)).astype(np.uint8) * 255
 
     scale = max(img_w, img_h) / 1000.0
     k_open = max(3, int(5 * scale) | 1)
-    k_close = max(5, int(9 * scale) | 1)
+    k_close = max(3, int(5 * scale) | 1)
     combined_mask = cv2.morphologyEx(combined_mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_open, k_open)))
     combined_mask = cv2.morphologyEx(combined_mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_close, k_close)))
 
@@ -291,7 +291,7 @@ def run_stage2_geometry(image_path):
     if dir_perp[0] + dir_perp[1] < 0:
         dir_perp = -dir_perp
 
-    # 3. 1D FFT 自適應排距 ＋ 1D 亮度峰值鎖定（精準對齊每一排太陽能板中心）
+    # 3. 1D FFT 自適應排距 ＋ 1D 亮度峰值鎖定（排除屋頂雜訊峰）
     proj_perp = all_pts_uv @ dir_perp
     proj_para_all = all_pts_uv @ dir_para
     min_perp, max_perp = float(np.min(proj_perp)), float(np.max(proj_perp))
@@ -338,12 +338,26 @@ def run_stage2_geometry(image_path):
     kernel = np.ones(k_smooth, dtype=np.float32) / k_smooth
     smooth_prof = np.convolve(profile, kernel, mode="same")
 
+    # 過濾掉屋頂邊緣低像素量與低亮度的假峰值
+    min_bin_count = max(25, int(np.max(bin_counts) * 0.12))
+    valid_bins = bin_counts >= min_bin_count
+    if np.any(valid_bins):
+        v_prof = smooth_prof[valid_bins]
+        prof_thresh = float(np.min(v_prof) + 0.25 * (np.max(v_prof) - np.min(v_prof)))
+    else:
+        prof_thresh = 0.0
+
     is_peak = np.zeros(n_bins, dtype=bool)
-    is_peak[1:-1] = (smooth_prof[1:-1] >= smooth_prof[:-2]) & (smooth_prof[1:-1] > smooth_prof[2:]) & (bin_counts[1:-1] > 10)
+    is_peak[1:-1] = (
+        (smooth_prof[1:-1] >= smooth_prof[:-2])
+        & (smooth_prof[1:-1] > smooth_prof[2:])
+        & (bin_counts[1:-1] >= min_bin_count)
+        & (smooth_prof[1:-1] >= prof_thresh)
+    )
     cand_peaks = np.where(is_peak)[0]
     cand_peaks = cand_peaks[np.argsort(smooth_prof[cand_peaks])[::-1]]
 
-    min_dist = step_px * 0.70
+    min_dist = step_px * 0.72
     selected_peaks = []
     for p in cand_peaks:
         if all(abs(p - sp) >= min_dist for sp in selected_peaks):
@@ -356,12 +370,12 @@ def run_stage2_geometry(image_path):
         p_vals = list(np.arange(min_perp + step_px * 0.5, max_perp, step_px))
 
     max_gap_px = max(15.0, para_span * 0.18)
-    min_row_len_px = max(12.0, para_span * 0.08)
+    min_row_len_px = max(16.0, para_span * 0.10)
 
     rows_info = []
     for p_val in p_vals:
         slice_pts = all_pts_uv[np.abs(proj_perp - p_val) <= (step_px * 0.35)]
-        if len(slice_pts) < 15:
+        if len(slice_pts) < min_bin_count:
             continue
 
         proj_para = slice_pts @ dir_para
@@ -372,6 +386,12 @@ def run_stage2_geometry(image_path):
         gap_indices = np.where(np.diff(sorted_proj) > max_gap_px)[0] + 1
         segments = np.split(sorted_pts, gap_indices)
         best_seg = max(segments, key=len)
+
+        # 驗證該排線段確實落在高信心太陽能板區域上，排除屋頂邊緣雜訊
+        seg_uv_int = best_seg.astype(int)
+        seg_pos_score = float(np.mean(pos_map[seg_uv_int[:, 1], seg_uv_int[:, 0]]))
+        if seg_pos_score < 0.42:
+            continue
 
         center_uv = np.mean(best_seg, axis=0)
         rel_proj = (best_seg - center_uv) @ dir_para
@@ -447,7 +467,57 @@ def run_stage3_boustrophedon(rows_info, config, auto_send=False, home_uv=None, a
         print(f"[Stage 3] 已將 {len(wp_array)} 個航點透過 UDP 傳送至地面站 {GCS_IP}:{GCS_WP_PORT}")
 
     return waypoints_uv, wp_array, segment_types
+def draw_waypoint_visualization(img, waypoints_uv, segment_types, rows_info=None):
+    """繪製高對比度巡檢航線與航點標記（供本機與地面站 UI 共用）"""
+    img_h, img_w, _ = img.shape
+    scale = max(img_w, img_h) / 1000.0
+    line_w = max(4, int(5 * scale))
+    turn_w = max(3, int(3.5 * scale))
+    dot_r = max(7, int(9 * scale))
+    font_s = max(0.65, 0.75 * scale)
+    text_w = max(2, int(2.2 * scale))
+    offset = int(14 * scale)
 
+    vis = img.copy()
+
+    # 先畫黑色外框描邊，再畫高飽和前景線，避免在亮白太陽能板上被吃色
+    for k in range(len(waypoints_uv) - 1):
+        p1 = tuple(waypoints_uv[k])
+        p2 = tuple(waypoints_uv[k + 1])
+        if segment_types[k] == "scan":
+            cv2.arrowedLine(vis, p1, p2, (0, 0, 0), line_w + 4, cv2.LINE_AA, tipLength=0.035)
+            cv2.arrowedLine(vis, p1, p2, (0, 90, 255), line_w, cv2.LINE_AA, tipLength=0.035)
+        else:
+            cv2.line(vis, p1, p2, (0, 0, 0), turn_w + 3, cv2.LINE_AA)
+            cv2.line(vis, p1, p2, (255, 220, 0), turn_w, cv2.LINE_AA)
+
+    for wp_idx, pt in enumerate(waypoints_uv, start=1):
+        center_pt = tuple(pt)
+        cv2.circle(vis, center_pt, dot_r + 2, (0, 0, 0), -1, cv2.LINE_AA)
+        cv2.circle(vis, center_pt, dot_r, (0, 230, 80), -1, cv2.LINE_AA)
+
+        text_pos = tuple(pt + np.array([offset // 2, -offset // 2]))
+        cv2.putText(vis, str(wp_idx), text_pos, cv2.FONT_HERSHEY_SIMPLEX, font_s * 0.85, (0, 0, 0), text_w + 3, cv2.LINE_AA)
+        cv2.putText(vis, str(wp_idx), text_pos, cv2.FONT_HERSHEY_SIMPLEX, font_s * 0.85, (255, 255, 255), text_w, cv2.LINE_AA)
+
+    # 起點與終點高亮標示
+    cv2.circle(vis, tuple(waypoints_uv[0]), dot_r + 4, (0, 0, 0), -1, cv2.LINE_AA)
+    cv2.circle(vis, tuple(waypoints_uv[0]), dot_r + 2, (0, 255, 0), -1, cv2.LINE_AA)
+    cv2.putText(vis, "START", tuple(waypoints_uv[0] + np.array([offset, 6])), cv2.FONT_HERSHEY_SIMPLEX, font_s, (0, 0, 0), text_w + 3, cv2.LINE_AA)
+    cv2.putText(vis, "START", tuple(waypoints_uv[0] + np.array([offset, 6])), cv2.FONT_HERSHEY_SIMPLEX, font_s, (0, 255, 0), text_w, cv2.LINE_AA)
+
+    cv2.circle(vis, tuple(waypoints_uv[-1]), dot_r + 4, (0, 0, 0), -1, cv2.LINE_AA)
+    cv2.circle(vis, tuple(waypoints_uv[-1]), dot_r + 2, (0, 0, 255), -1, cv2.LINE_AA)
+    cv2.putText(vis, "END", tuple(waypoints_uv[-1] + np.array([offset, 6])), cv2.FONT_HERSHEY_SIMPLEX, font_s, (0, 0, 0), text_w + 3, cv2.LINE_AA)
+    cv2.putText(vis, "END", tuple(waypoints_uv[-1] + np.array([offset, 6])), cv2.FONT_HERSHEY_SIMPLEX, font_s, (0, 60, 255), text_w, cv2.LINE_AA)
+
+    if rows_info:
+        for idx, r in enumerate(rows_info):
+            mid_uv = ((r["start_uv"] + r["end_uv"]) / 2).astype(int)
+            cv2.putText(vis, f"R{idx+1}", tuple(mid_uv), cv2.FONT_HERSHEY_SIMPLEX, font_s, (0, 0, 0), text_w + 3, cv2.LINE_AA)
+            cv2.putText(vis, f"R{idx+1}", tuple(mid_uv), cv2.FONT_HERSHEY_SIMPLEX, font_s, (255, 255, 255), text_w, cv2.LINE_AA)
+
+    return vis
 # ==========================================
 # 主程式執行與視覺化（跨解析度自適應縮放）
 # ==========================================

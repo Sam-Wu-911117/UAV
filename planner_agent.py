@@ -44,15 +44,7 @@ def handle_client(conn):
         waypoints_uv, _, seg_types = planner.run_stage3_boustrophedon(rows_info, cfg, auto_send=False)
 
         # 繪製機載端預覽軌跡圖並編碼回傳
-        vis = img.copy()
-        for k in range(len(waypoints_uv) - 1):
-            if seg_types[k] == "scan":
-                cv2.arrowedLine(vis, tuple(waypoints_uv[k]), tuple(waypoints_uv[k + 1]), (0, 255, 255), 2, tipLength=0.04)
-            else:
-                cv2.line(vis, tuple(waypoints_uv[k]), tuple(waypoints_uv[k + 1]), (0, 60, 255), 2, cv2.LINE_AA)
-        for idx, pt in enumerate(waypoints_uv, start=1):
-            cv2.circle(vis, tuple(pt), 5, (0, 255, 0), -1)
-            cv2.putText(vis, str(idx), tuple(pt + np.array([6, -6])), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+        vis = planner.draw_waypoint_visualization(img, waypoints_uv, seg_types, rows_info)
 
         _, enc_png = cv2.imencode(".png", vis)
         resp = {
