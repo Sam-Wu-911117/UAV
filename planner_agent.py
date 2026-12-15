@@ -42,7 +42,7 @@ def handle_client(conn):
         img, _, rows_info = planner.run_stage2_geometry(in_path)
         waypoints_uv, _, seg_types = planner.run_stage3_boustrophedon(rows_info, cfg, auto_send=False)
 
-        # 直接於完整原圖繪製粗線無數字結果圖（不裁切）
+        # 直接在完整原圖繪製粗線無數字結果圖（完全不裁切）
         vis = planner.draw_waypoint_visualization(img, waypoints_uv, seg_types)
 
         _, enc_vis = cv2.imencode(".png", vis)
