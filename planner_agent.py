@@ -7,7 +7,7 @@ import socket
 import struct
 import cv2
 import numpy as np
-import vla_solar_planner_2 as planner
+import vla_solar_planner as planner
 
 HOST = "0.0.0.0"
 PORT = 5008
