@@ -21,17 +21,11 @@ GCS_WP_PORT = 5007
 plt.rcParams['font.sans-serif'] = ['Microsoft JhengHei', 'SimHei', 'Arial']
 plt.rcParams['axes.unicode_minus'] = False
 
-# ==========================================
-# 0. 全域參數與任務指令設定
-# ==========================================
 MODEL_ID = "HuggingFaceTB/SmolVLM2-256M-Video-Instruct"
 IMAGE_PATH = "PV_panel.jpg"
 IMG_WIDTH_M = 45.0
 IMG_HEIGHT_M = 19.0
 INSPECTION_ALTITUDE_M = 7.0
-SWATH_WIDTH_M = 2.5
-TURN_MARGIN_M = 0.0
-
 USER_INSTRUCTION = "規劃巡檢路線高度為7m，類牛耕法，從左上角開始。"
 
 
@@ -76,37 +70,15 @@ Instruction: {instruction}
 JSON:"""
 
     image = Image.open(image_path).convert("RGB")
-    messages = [
-        {
-            "role": "user",
-            "content": [
-                {"type": "image", "image": image},
-                {"type": "text", "text": prompt_text}
-            ]
-        }
-    ]
-
+    messages = [{"role": "user", "content": [{"type": "image", "image": image}, {"type": "text", "text": prompt_text}]}]
     inputs = processor.apply_chat_template(
-        messages,
-        add_generation_prompt=True,
-        tokenize=True,
-        return_dict=True,
-        return_tensors="pt"
+        messages, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt"
     ).to(device, dtype=dtype)
 
     with torch.no_grad():
-        generated_ids = model.generate(
-            **inputs,
-            max_new_tokens=200,
-            do_sample=False,
-            repetition_penalty=1.15
-        )
+        generated_ids = model.generate(**inputs, max_new_tokens=200, do_sample=False, repetition_penalty=1.15)
 
-    generated_text = processor.batch_decode(
-        generated_ids[:, inputs["input_ids"].shape[1]:],
-        skip_special_tokens=True
-    )[0].strip()
-
+    generated_text = processor.batch_decode(generated_ids[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True)[0].strip()
     cleaned_text = re.sub(r"```json|```", "", generated_text).strip()
     candidates = re.findall(r"\{[^{}]*\}", cleaned_text, re.DOTALL)
 
@@ -124,13 +96,7 @@ JSON:"""
             break
 
     if config is None:
-        config = {
-            "target": "solar_panel_array",
-            "pattern": "boustrophedon",
-            "inspection_start": "upper_left",
-            "avoid_zones": ["obstacles"],
-            "row_orientation": "auto"
-        }
+        config = {"target": "solar_panel_array", "pattern": "boustrophedon", "inspection_start": "upper_left", "avoid_zones": ["obstacles"], "row_orientation": "auto"}
 
     config["pattern"] = "boustrophedon"
     config["inspection_start"] = "upper_left"
@@ -140,15 +106,12 @@ JSON:"""
     with open("mission_config.json", "w", encoding="utf-8") as f:
         json.dump(config, f, indent=2, ensure_ascii=False)
 
-    print(
-        f"[Stage 1] 完成（耗時 {time.time() - t0:.2f} 秒）| "
-        f"起點: {config.get('inspection_start')} | 高度: {config.get('altitude_m')} m"
-    )
+    print(f"[Stage 1] 完成（耗時 {time.time() - t0:.2f} 秒）| 高度: {config.get('altitude_m')} m")
     return config
 
 
 # ==========================================
-# Stage 2: CLIPSeg 分割 ＋ Otsu 去除屋頂 ＋ 凸包密度正交校驗 ＋ 1D FFT 排線擷取
+# Stage 2: CLIPSeg ＋ Otsu 去屋頂 ＋ 輪廓長軸直接擷取每排太陽能板（零翻轉、不裁切）
 # ==========================================
 def run_stage2_geometry(image_path):
     img = cv2.imread(image_path)
@@ -166,19 +129,8 @@ def run_stage2_geometry(image_path):
     seg_model.eval()
 
     pil_img = Image.open(image_path).convert("RGB")
-    prompts = [
-        "solar panels",
-        "trees and green foliage",
-        "empty blank concrete roof",
-        "building and road"
-    ]
-
-    inputs = seg_processor(
-        text=prompts,
-        images=[pil_img] * len(prompts),
-        padding=True,
-        return_tensors="pt"
-    ).to(device)
+    prompts = ["solar panels", "trees and green foliage", "empty blank concrete roof", "building and road"]
+    inputs = seg_processor(text=prompts, images=[pil_img] * len(prompts), padding=True, return_tensors="pt").to(device)
 
     with torch.no_grad():
         outputs = seg_model(**inputs)
@@ -191,10 +143,10 @@ def run_stage2_geometry(image_path):
     pos_map = cv2.resize(probs[0], (img_w, img_h), interpolation=cv2.INTER_LINEAR)
     neg_map = cv2.resize(np.max(probs[1:], axis=0), (img_w, img_h), interpolation=cv2.INTER_LINEAR)
 
-    # 1. CLIPSeg 粗遮罩 ＋ Otsu 去除深色屋頂 ＋ 開運算濾除細白邊線
-    rough_mask = (pos_map > neg_map) & (pos_map > 0.30)
+    # 1. CLIPSeg 粗遮罩 ＋ Otsu 去除深色屋頂 ＋ 開運算去除細白屋頂邊線
+    rough_mask = (pos_map > neg_map) & (pos_map > 0.28)
     if np.sum(rough_mask) < img_area * 0.01:
-        rel_thresh = max(0.12, float(np.percentile(pos_map, 78)))
+        rel_thresh = max(0.12, float(np.percentile(pos_map, 75)))
         rough_mask = (pos_map > neg_map) & (pos_map >= rel_thresh)
 
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
@@ -204,202 +156,113 @@ def run_stage2_geometry(image_path):
     else:
         combined_mask = rough_mask.astype(np.uint8) * 255
 
-    if np.sum(combined_mask > 0) < img_area * 0.008:
-        combined_mask = rough_mask.astype(np.uint8) * 255
-
     scale = max(img_w, img_h) / 1000.0
-    k_open = max(9, int(13 * scale) | 1)
-    k_close = max(3, int(5 * scale) | 1)
+    k_open = max(7, int(9 * scale) | 1)
     combined_mask = cv2.morphologyEx(combined_mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_open, k_open)))
-    combined_mask = cv2.morphologyEx(combined_mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_close, k_close)))
 
-    all_pts_vu = np.argwhere(combined_mask > 0)
-    if len(all_pts_vu) == 0:
-        raise ValueError("[Stage 2 錯誤] CLIPSeg 未擷取到任何太陽能板像素。")
-    all_pts_uv = np.fliplr(all_pts_vu).astype(np.float32)
+    # 2. 直接找所有太陽能板輪廓，以最小外接矩形長軸決定唯一正確排向（絕不 90° 翻轉）
+    contours, _ = cv2.findContours(combined_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    min_blob_area = max(150.0, img_area * 0.0004)
 
-    # 建立太陽能板陣列凸包遮罩（含板面與行間暗縫，用於正交密度校驗）
-    hull = cv2.convexHull(all_pts_uv.astype(np.int32))
-    env_mask = np.zeros((img_h, img_w), dtype=np.uint8)
-    cv2.fillConvexPoly(env_mask, hull, 255)
+    valid_blobs = []
+    angle_vectors = []
+    blob_widths = []
 
-    # 2. Sobel 梯度主軸角解算
-    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
-    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
-    mag = cv2.magnitude(gx, gy)
-
-    valid = env_mask > 0
-    mag_v = mag[valid]
-    strong = mag_v >= np.percentile(mag_v, 75)
-    gx_s = gx[valid][strong]
-    gy_s = gy[valid][strong]
-    w_s = (mag_v[strong] ** 2)
-
-    tx, ty = gy_s.copy(), -gx_s.copy()
-    flip = tx < 0
-    tx[flip] = -tx[flip]
-    ty[flip] = -ty[flip]
-
-    angles = np.degrees(np.arctan2(-ty, tx))
-    bins = np.linspace(-90, 90, 91)
-    hist, bin_edges = np.histogram(angles, bins=bins, weights=w_s)
-    peak_idx = int(np.argmax(hist))
-    peak_center = (bin_edges[peak_idx] + bin_edges[peak_idx + 1]) / 2.0
-
-    near = np.abs(angles - peak_center) <= 6.0
-    cand_angle = float(np.average(angles[near], weights=w_s[near])) if np.any(near) else peak_center
-
-    # 2.5 凸包內板面密度正交校驗（徹底防止 90° 旋轉錯位）
-    perp_angle = cand_angle - 90.0 if cand_angle > 0 else cand_angle + 90.0
-    center = (img_w / 2.0, img_h / 2.0)
-
-    best_angle = cand_angle
-    best_var = -1.0
-    best_row_density = None
-
-    for test_ang in (cand_angle, perp_angle):
-        M = cv2.getRotationMatrix2D(center, -test_ang, 1.0)
-        rot_panel = (cv2.warpAffine(combined_mask, M, (img_w, img_h), flags=cv2.INTER_NEAREST) > 0).astype(np.float32)
-        rot_env = (cv2.warpAffine(env_mask, M, (img_w, img_h), flags=cv2.INTER_NEAREST) > 0).astype(np.float32)
-
-        env_counts = rot_env.sum(axis=1)
-        valid_rows = env_counts > max(15.0, float(np.max(env_counts)) * 0.15)
-        if valid_rows.sum() < 8:
+    for cnt in contours:
+        area = cv2.contourArea(cnt)
+        if area < min_blob_area:
+            continue
+        rect = cv2.minAreaRect(cnt)
+        (cx, cy), (rw, rh), ang = rect
+        long_side = max(rw, rh)
+        short_side = min(rw, rh)
+        if short_side < 5:
             continue
 
-        row_density = rot_panel.sum(axis=1)[valid_rows] / env_counts[valid_rows]
-        score = float(np.var(row_density))
-        if score > best_var:
-            best_var = score
-            best_angle = test_ang
-            best_row_density = row_density
+        # 取得長軸方向向量（統一指向右半平面 dx >= 0）
+        box = cv2.boxPoints(rect)
+        e1 = box[1] - box[0]
+        e2 = box[2] - box[1]
+        long_vec = e1 if np.linalg.norm(e1) >= np.linalg.norm(e2) else e2
+        long_vec = long_vec / (np.linalg.norm(long_vec) + 1e-9)
+        if long_vec[0] < 0:
+            long_vec = -long_vec
 
-    rad = np.radians(best_angle)
-    dir_para = np.array([np.cos(rad), -np.sin(rad)], dtype=np.float32)
-    dir_para = dir_para / np.linalg.norm(dir_para)
+        valid_blobs.append({
+            "pts": cnt.reshape(-1, 2).astype(np.float32),
+            "area": area,
+            "long_side": long_side,
+            "short_side": short_side,
+        })
+        blob_widths.append(short_side)
 
-    dir_perp = np.array([-dir_para[1], dir_para[0]])
+        # 長寬比 >= 1.6 的長條太陽能板參與主軸投票（權重為面積）
+        if long_side / short_side >= 1.6:
+            angle_vectors.append((long_vec, area))
+
+    if not valid_blobs:
+        raise ValueError("[Stage 2 錯誤] 未偵測到太陽能板輪廓。")
+
+    # 計算加權平均長軸方向 dir_para
+    if angle_vectors:
+        # 使用倍角法平均，避免正負 90 度邊界抵消
+        sin2 = sum(w * np.sin(2.0 * np.arctan2(v[1], v[0])) for v, w in angle_vectors)
+        cos2 = sum(w * np.cos(2.0 * np.arctan2(v[1], v[0])) for v, w in angle_vectors)
+        mean_rad = 0.5 * np.arctan2(sin2, cos2)
+        dir_para = np.array([np.cos(mean_rad), np.sin(mean_rad)], dtype=np.float32)
+    else:
+        dir_para = np.array([1.0, 0.0], dtype=np.float32)
+
+    if dir_para[0] < 0:
+        dir_para = -dir_para
+
+    # 垂直方向 dir_perp（由左上往右下遞增）
+    dir_perp = np.array([-dir_para[1], dir_para[0]], dtype=np.float32)
     if dir_perp[0] + dir_perp[1] < 0:
         dir_perp = -dir_perp
 
-    # 3. 1D FFT 自適應排距 ＋ 板面像素量峰值鎖定
-    proj_perp = all_pts_uv @ dir_perp
-    proj_para_all = all_pts_uv @ dir_para
-    min_perp, max_perp = float(np.min(proj_perp)), float(np.max(proj_perp))
-    perp_span = max_perp - min_perp
-    para_span = float(np.max(proj_para_all) - np.min(proj_para_all))
+    # 3. 依每塊輪廓在垂直軸上的投影中心進行同排合併（解決單排被陰影切斷的問題）
+    median_w = float(np.median(blob_widths))
+    merge_tol = max(12.0, median_w * 0.65)
 
-    px_per_m = ((img_w / IMG_WIDTH_M) + (img_h / IMG_HEIGHT_M)) / 2.0
-    step_px = max(10.0, SWATH_WIDTH_M * px_per_m)
+    for b in valid_blobs:
+        b["perp_c"] = float(np.mean(b["pts"] @ dir_perp))
 
-    if best_row_density is not None and len(best_row_density) >= 16:
-        sig = best_row_density - np.mean(best_row_density)
-        sig = sig * np.hanning(len(sig))
-        n_fft = max(4096, len(sig) * 8)
-        fft_mag = np.abs(np.fft.rfft(sig, n=n_fft))
-        freqs = np.fft.rfftfreq(n_fft, d=1.0)
+    valid_blobs.sort(key=lambda b: b["perp_c"])
+    groups = []
+    for b in valid_blobs:
+        # 濾除過細的屋頂邊線雜訊
+        if b["short_side"] < median_w * 0.35:
+            continue
+        if not groups or abs(b["perp_c"] - groups[-1]["perp_c"]) > merge_tol:
+            groups.append({"perp_c": b["perp_c"], "pts_list": [b["pts"]]})
+        else:
+            groups[-1]["pts_list"].append(b["pts"])
+            all_g_pts = np.vstack(groups[-1]["pts_list"])
+            groups[-1]["perp_c"] = float(np.mean(all_g_pts @ dir_perp))
 
-        min_period = max(12.0, perp_span / 16.0)
-        max_period = max(min_period + 1.0, perp_span / 3.0)
-        periods = 1.0 / np.where(freqs > 0, freqs, 1e-9)
-        valid_f = (freqs > 0) & (periods >= min_period) & (periods <= max_period)
-
-        if np.any(valid_f):
-            valid_indices = np.where(valid_f)[0]
-            best_idx = valid_indices[int(np.argmax(fft_mag[valid_indices]))]
-            peak_f = freqs[best_idx]
-            peak_mag = fft_mag[best_idx]
-
-            half_f = peak_f / 2.0
-            half_idx = int(np.argmin(np.abs(freqs - half_f)))
-            if valid_f[half_idx] and fft_mag[half_idx] >= peak_mag * 0.60:
-                peak_f = freqs[half_idx]
-
-            step_px = float(1.0 / peak_f)
-            print(f"[Stage 2] 1D FFT 量測太陽能板排距: {step_px:.1f} px (預估約 {perp_span / step_px:.1f} 排)")
-
-    # 直接以板面像素量（bin_counts）找每一排中心，避免低像素雜訊產生假峰
-    n_bins = max(16, int(np.ceil(perp_span)) + 1)
-    bin_idx = np.clip((proj_perp - min_perp).astype(int), 0, n_bins - 1)
-    bin_counts = np.bincount(bin_idx, minlength=n_bins).astype(np.float32)
-
-    k_smooth = max(3, int(step_px * 0.25) | 1)
-    kernel = np.ones(k_smooth, dtype=np.float32) / k_smooth
-    smooth_counts = np.convolve(bin_counts, kernel, mode="same")
-
-    min_bin_count = max(18.0, float(np.max(smooth_counts)) * 0.08)
-    is_peak = np.zeros(n_bins, dtype=bool)
-    is_peak[1:-1] = (
-        (smooth_counts[1:-1] >= smooth_counts[:-2])
-        & (smooth_counts[1:-1] > smooth_counts[2:])
-        & (smooth_counts[1:-1] >= min_bin_count)
-    )
-    cand_peaks = np.where(is_peak)[0]
-    cand_peaks = cand_peaks[np.argsort(smooth_counts[cand_peaks])[::-1]]
-
-    min_dist = step_px * 0.72
-    selected_peaks = []
-    for p in cand_peaks:
-        if all(abs(p - sp) >= min_dist for sp in selected_peaks):
-            selected_peaks.append(p)
-    selected_peaks.sort()
-
-    if len(selected_peaks) >= 2:
-        p_vals = [min_perp + float(p) for p in selected_peaks]
-    else:
-        p_vals = list(np.arange(min_perp + step_px * 0.5, max_perp, step_px))
-
-    max_gap_px = max(20.0, para_span * 0.15)
-    raw_rows = []
-    for p_val in p_vals:
-        slice_pts = all_pts_uv[np.abs(proj_perp - p_val) <= (step_px * 0.35)]
-        if len(slice_pts) < min_bin_count:
+    # 4. 為每一排產生精準中心線起終點
+    rows_info = []
+    for g in groups:
+        pts = np.vstack(g["pts_list"])
+        center_uv = np.mean(pts, axis=0)
+        rel_para = (pts - center_uv) @ dir_para
+        r_min, r_max = np.percentile(rel_para, [1, 99])
+        if (r_max - r_min) < median_w * 1.2:
             continue
 
-        proj_para = slice_pts @ dir_para
-        order = np.argsort(proj_para)
-        sorted_proj = proj_para[order]
-        sorted_pts = slice_pts[order]
-
-        gap_indices = np.where(np.diff(sorted_proj) > max_gap_px)[0] + 1
-        segments = np.split(sorted_pts, gap_indices)
-        best_seg = max(segments, key=len)
-
-        center_uv = np.mean(best_seg, axis=0)
-        rel_proj = (best_seg - center_uv) @ dir_para
-        r_min, r_max = np.percentile(rel_proj, [1, 99])
-        row_len = float(r_max - r_min)
-
-        seg_uv_int = best_seg.astype(int)
-        pos_score = float(np.mean(pos_map[seg_uv_int[:, 1], seg_uv_int[:, 0]]))
-
-        raw_rows.append({
-            "perp_order": float(p_val),
-            "start_uv": (center_uv + r_min * dir_para).astype(int),
-            "end_uv": (center_uv + r_max * dir_para).astype(int),
-            "row_len": row_len,
-            "pos_score": pos_score,
+        start_uv = (center_uv + r_min * dir_para).astype(int)
+        end_uv = (center_uv + r_max * dir_para).astype(int)
+        rows_info.append({
+            "perp_order": g["perp_c"],
+            "start_uv": start_uv,
+            "end_uv": end_uv,
+            "start_m": pixel_to_metric(start_uv, img_w, img_h),
+            "end_m": pixel_to_metric(end_uv, img_w, img_h),
         })
 
-    rows_info = []
-    if raw_rows:
-        max_len = max(r["row_len"] for r in raw_rows)
-        max_pos = max(r["pos_score"] for r in raw_rows)
-        for r in raw_rows:
-            if r["row_len"] < max_len * 0.12:
-                continue
-            if r["pos_score"] < max_pos * 0.50:
-                continue
-            rows_info.append({
-                "perp_order": r["perp_order"],
-                "start_uv": r["start_uv"],
-                "end_uv": r["end_uv"],
-                "start_m": pixel_to_metric(r["start_uv"], img_w, img_h),
-                "end_m": pixel_to_metric(r["end_uv"], img_w, img_h),
-            })
-
     theta_deg = np.degrees(np.arctan2(-dir_para[1], dir_para[0]))
-    print(f"[Stage 2] 完成：{len(rows_info)} 條巡檢線 | 主軸角: {theta_deg:.1f}° (密度變異數: {best_var:.4f})")
+    print(f"[Stage 2] 輪廓長軸法完成：{len(rows_info)} 排太陽能板 | 主軸角: {theta_deg:.1f}° | 平均板寬: {median_w:.1f} px")
     return img, combined_mask, rows_info
 
 
@@ -412,12 +275,8 @@ def run_stage3_boustrophedon(rows_info, config, auto_send=False, home_uv=None, a
 
     alt_m = float(altitude_m if altitude_m is not None else config.get("altitude_m", INSPECTION_ALTITUDE_M))
     rows_info.sort(key=lambda r: r["perp_order"])
-    start_desc = "upper_left"
 
-    waypoints_m = []
-    waypoints_uv = []
-    segment_types = []
-
+    waypoints_m, waypoints_uv, segment_types = [], [], []
     for idx, r in enumerate(rows_info):
         go_right_to_left = (idx % 2 == 1)
         if not go_right_to_left:
@@ -439,7 +298,7 @@ def run_stage3_boustrophedon(rows_info, config, auto_send=False, home_uv=None, a
 
     wp_array = np.array(waypoints_m)
     np.savetxt("pv_boustrophedon_waypoints.csv", wp_array, delimiter=",", header="X_m,Y_m,Z_m", comments="")
-    print(f"[Stage 3] 依起點 '{start_desc}'、高度 {alt_m:.1f}m 生成 {len(wp_array)} 個航點")
+    print(f"[Stage 3] 生成 {len(wp_array)} 個航點（高度 {alt_m:.1f}m）")
 
     if auto_send:
         wp_payload = json.dumps({"waypoints": wp_array.tolist()}).encode("utf-8")
@@ -453,7 +312,7 @@ def run_stage3_boustrophedon(rows_info, config, auto_send=False, home_uv=None, a
 
 
 # ==========================================
-# 高對比粗線條繪圖（維持完整原圖不裁切、無任何數字與文字）
+# 高對比粗線條繪圖（完整原圖不裁切、無任何數字與文字）
 # ==========================================
 def draw_waypoint_visualization(img, waypoints_uv, segment_types):
     img_h, img_w, _ = img.shape
@@ -475,11 +334,9 @@ def draw_waypoint_visualization(img, waypoints_uv, segment_types):
             cv2.line(vis, p1, p2, (255, 220, 0), turn_w, cv2.LINE_AA)
 
     for pt in waypoints_uv:
-        center_pt = tuple(pt)
-        cv2.circle(vis, center_pt, dot_r + 3, (0, 0, 0), -1, cv2.LINE_AA)
-        cv2.circle(vis, center_pt, dot_r, (0, 230, 80), -1, cv2.LINE_AA)
+        cv2.circle(vis, tuple(pt), dot_r + 3, (0, 0, 0), -1, cv2.LINE_AA)
+        cv2.circle(vis, tuple(pt), dot_r, (0, 230, 80), -1, cv2.LINE_AA)
 
-    # 起點（亮綠）與終點（亮紅）加大標示
     cv2.circle(vis, tuple(waypoints_uv[0]), dot_r + 6, (0, 0, 0), -1, cv2.LINE_AA)
     cv2.circle(vis, tuple(waypoints_uv[0]), dot_r + 3, (0, 255, 0), -1, cv2.LINE_AA)
 
