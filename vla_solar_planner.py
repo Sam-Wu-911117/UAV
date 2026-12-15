@@ -33,13 +33,23 @@ INSPECTION_ALTITUDE_M = 7.0
 SWATH_WIDTH_M = 2.5          # 保底掃描行距（公尺）
 TURN_MARGIN_M = 0.0          # 巡檢端點向外延伸的轉彎緩衝距離（公尺）
 
-USER_INSTRUCTION = "請以類牛耕法從右下角開始、左上角結束，巡檢所有太陽能板，並避開樹木。"
+USER_INSTRUCTION = "規劃巡檢路線高度為7m，類牛耕法，起點由地圖取得。"
+
 
 def pixel_to_metric(pt_uv, w, h):
     u, v = pt_uv
     x_m = (u / w) * IMG_WIDTH_M
     y_m = ((h - v) / h) * IMG_HEIGHT_M
     return np.array([x_m, y_m])
+
+
+def extract_altitude_from_instruction(instruction, default_alt=INSPECTION_ALTITUDE_M):
+    """從提示詞中解析巡檢高度（公尺），例如 '高度為7m' 或 '高度 10.5 公尺'"""
+    m = re.search(r"高度(?:為|設定為|設為)?\s*(\d+(?:\.\d+)?)\s*(?:m|公尺|米)?", instruction, re.IGNORECASE)
+    if m:
+        return float(m.group(1))
+    return float(default_alt)
+
 
 # ==========================================
 # Stage 1: SmolVLM2 語意與任務約束解析
@@ -60,12 +70,12 @@ def run_stage1_vlm(image_path, instruction):
     prompt_text = f"""Extract the mission parameters from the aerial image and Chinese instruction into a JSON object.
 
 Example 1:
-Instruction: 請以類牛耕法從左上角開始、右下角結束，巡檢所有太陽能板，並避開樹木。
-JSON: {{"target": "solar_panel_array", "pattern": "boustrophedon", "inspection_start": "upper_left", "inspection_end": "lower_right", "avoid_zones": ["trees"], "row_orientation": "diagonal"}}
+Instruction: 規劃巡檢路線高度為7m，類牛耕法，起點由地圖取得。
+JSON: {{"target": "solar_panel_array", "pattern": "boustrophedon", "inspection_start": "from_map", "altitude_m": 7.0, "avoid_zones": ["trees"], "row_orientation": "auto"}}
 
 Example 2:
 Instruction: 請以類牛耕法從右下角開始、左上角結束，巡檢所有太陽能板，並避開建築物。
-JSON: {{"target": "solar_panel_array", "pattern": "boustrophedon", "inspection_start": "lower_right", "inspection_end": "upper_left", "avoid_zones": ["buildings"], "row_orientation": "diagonal"}}
+JSON: {{"target": "solar_panel_array", "pattern": "boustrophedon", "inspection_start": "lower_right", "inspection_end": "upper_left", "altitude_m": 7.0, "avoid_zones": ["buildings"], "row_orientation": "diagonal"}}
 
 Now process the following:
 Instruction: {instruction}
@@ -119,34 +129,29 @@ JSON:"""
                 parsed = ast.literal_eval(cand)
             except Exception:
                 continue
-        if isinstance(parsed, dict) and "inspection_start" in parsed:
+        if isinstance(parsed, dict) and ("inspection_start" in parsed or "target" in parsed):
             config = parsed
             break
 
     if config is None:
-        print("[Stage 1 警告] VLM 未輸出標準 JSON，自動啟用指令關鍵字保底解析。")
-        inst_lower = instruction.lower()
-        if re.search(r"(從右下|右下角開始|from\s+lower_right)", inst_lower):
-            start_pos, end_pos = "lower_right", "upper_left"
-        elif re.search(r"(從右上|右上角開始|from\s+upper_right)", inst_lower):
-            start_pos, end_pos = "upper_right", "lower_left"
-        elif re.search(r"(從左下|左下角開始|from\s+lower_left)", inst_lower):
-            start_pos, end_pos = "lower_left", "upper_right"
-        else:
-            start_pos, end_pos = "upper_left", "lower_right"
-
+        print("[Stage 1 警告] VLM 未輸出標準 JSON，自動啟用規則保底解析。")
         config = {
             "target": "solar_panel_array",
             "pattern": "boustrophedon",
-            "inspection_start": start_pos,
-            "inspection_end": end_pos,
+            "inspection_start": "from_map",
             "avoid_zones": ["obstacles"],
             "row_orientation": "auto"
         }
 
-    # 無論 VLM 是否成功輸出 JSON，皆依明確指令校準起終點（防止輕量模型誤抄範例）
+    # 強制鎖定類牛耕法與動態解析高度
+    config["pattern"] = "boustrophedon"
+    config["altitude_m"] = extract_altitude_from_instruction(instruction, INSPECTION_ALTITUDE_M)
+
+    # 依明確指令校準起終點；若指定由地圖取得則設為 from_map
     inst_lower = instruction.lower()
-    if re.search(r"(從右下|右下角開始|from\s+lower_right)", inst_lower):
+    if re.search(r"(起點由地圖|地圖起點|from_map)", inst_lower):
+        config["inspection_start"] = "from_map"
+    elif re.search(r"(從右下|右下角開始|from\s+lower_right)", inst_lower):
         config["inspection_start"] = "lower_right"
         config["inspection_end"] = "upper_left"
     elif re.search(r"(從右上|右上角開始|from\s+upper_right)", inst_lower):
@@ -158,12 +163,18 @@ JSON:"""
     elif re.search(r"(從左上|左上角開始|from\s+upper_left)", inst_lower):
         config["inspection_start"] = "upper_left"
         config["inspection_end"] = "lower_right"
+    else:
+        config.setdefault("inspection_start", "from_map")
 
     with open("mission_config.json", "w", encoding="utf-8") as f:
         json.dump(config, f, indent=2, ensure_ascii=False)
 
-    print(f"[Stage 1] 完成（耗時 {time.time() - t0:.2f} 秒）| 解析起點: {config.get('inspection_start')}")
+    print(
+        f"[Stage 1] 完成（耗時 {time.time() - t0:.2f} 秒）| "
+        f"起點模式: {config.get('inspection_start')} | 高度: {config.get('altitude_m')} m"
+    )
     return config
+
 
 # ==========================================
 # Stage 2: CLIPSeg 正負語意分割 ＋ Sobel 主軸解算 ＋ 正交校驗 ＋ 1D FFT 自適應掃描線切分
@@ -329,7 +340,6 @@ def run_stage2_geometry(image_path):
             step_px = float(1.0 / peak_f)
             print(f"[Stage 2] 1D FFT 自動量測太陽能板排距: {step_px:.1f} px (預估約 {perp_span / step_px:.1f} 排)")
 
-    # 建立沿 dir_perp 的 1D 亮度剖面（1 像素一格），直接找尋每一排的亮面波峰中心
     n_bins = max(16, int(np.ceil(perp_span)) + 1)
     bin_idx = np.clip((proj_perp - min_perp).astype(int), 0, n_bins - 1)
     gray_vals = gray_f[all_pts_vu[:, 0], all_pts_vu[:, 1]]
@@ -337,16 +347,14 @@ def run_stage2_geometry(image_path):
     bin_sums = np.bincount(bin_idx, weights=gray_vals, minlength=n_bins)
     profile = np.divide(bin_sums, bin_counts, out=np.zeros(n_bins, dtype=np.float32), where=bin_counts > 0)
 
-    # 平滑濾除單片太陽能板格線雜訊，保留整排亮面波峰
     k_smooth = max(3, int(step_px * 0.35) | 1)
     kernel = np.ones(k_smooth, dtype=np.float32) / k_smooth
     smooth_prof = np.convolve(profile, kernel, mode="same")
 
-    # 擷取局部最大值並以 min_dist = step_px * 0.70 執行非極大值抑制 (NMS)
     is_peak = np.zeros(n_bins, dtype=bool)
     is_peak[1:-1] = (smooth_prof[1:-1] >= smooth_prof[:-2]) & (smooth_prof[1:-1] > smooth_prof[2:]) & (bin_counts[1:-1] > 10)
     cand_peaks = np.where(is_peak)[0]
-    cand_peaks = cand_peaks[np.argsort(smooth_prof[cand_peaks])[::-1]]  # 依亮度由高至低排序
+    cand_peaks = cand_peaks[np.argsort(smooth_prof[cand_peaks])[::-1]]
 
     min_dist = step_px * 0.70
     selected_peaks = []
@@ -355,7 +363,6 @@ def run_stage2_geometry(image_path):
             selected_peaks.append(p)
     selected_peaks.sort()
 
-    # 若峰值偵測不足（極度模糊影像），自動回退至等距切分
     if len(selected_peaks) >= 2:
         p_vals = [min_perp + float(p) for p in selected_peaks]
     else:
@@ -401,15 +408,40 @@ def run_stage2_geometry(image_path):
     print(f"[Stage 2] CLIPSeg＋掃描線完成：{len(rows_info)} 條巡檢線 | 主軸角: {theta_deg:.1f}° (候選: {cand_angle:.1f}°)")
     return img, combined_mask, rows_info
 
-# ==========================================
-# Stage 3: 類牛耕法動態排序 ＋ 貼邊直線切角轉彎（地面站風格）
-# ==========================================
-def run_stage3_boustrophedon(rows_info, config, auto_send=False):
-    start_corner = config.get("inspection_start", "upper_left").lower()
 
-    reverse_rows = start_corner in ["lower_right", "lower_left"]
-    rows_info.sort(key=lambda r: r["perp_order"], reverse=reverse_rows)
-    start_from_right = start_corner in ["upper_right", "lower_right"]
+# ==========================================
+# Stage 3: 類牛耕法動態排序（支援地圖起飛點自動選起點＋動態高度）
+# ==========================================
+def run_stage3_boustrophedon(rows_info, config, auto_send=False, home_uv=None, altitude_m=None):
+    if not rows_info:
+        raise ValueError("[Stage 3 錯誤] 無可用巡檢排線。")
+
+    alt_m = float(altitude_m if altitude_m is not None else config.get("altitude_m", INSPECTION_ALTITUDE_M))
+    start_corner = str(config.get("inspection_start", "from_map")).lower()
+
+    # 先依 perp_order 由小到大排序（0 為頂排，-1 為底排）
+    rows_info.sort(key=lambda r: r["perp_order"])
+
+    if home_uv is not None:
+        # 依地圖起飛點 (home_u, home_v) 自動比對陣列四個角落，選取最近端點為起點
+        h_pt = np.array(home_uv, dtype=np.float32)
+        candidates = [
+            (False, False, np.linalg.norm(rows_info[0]["start_uv"] - h_pt)),   # 頂排左端
+            (False, True,  np.linalg.norm(rows_info[0]["end_uv"] - h_pt)),     # 頂排右端
+            (True,  False, np.linalg.norm(rows_info[-1]["start_uv"] - h_pt)),  # 底排左端
+            (True,  True,  np.linalg.norm(rows_info[-1]["end_uv"] - h_pt)),    # 底排右端
+        ]
+        reverse_rows, start_from_right, _ = min(candidates, key=lambda x: x[2])
+        start_desc = f"from_map(reverse={reverse_rows}, right={start_from_right})"
+    else:
+        if start_corner == "from_map":
+            start_corner = "lower_right"
+        reverse_rows = start_corner in ["lower_right", "lower_left"]
+        start_from_right = start_corner in ["upper_right", "lower_right"]
+        start_desc = start_corner
+
+    if reverse_rows:
+        rows_info.reverse()
 
     waypoints_m = []
     waypoints_uv = []
@@ -424,11 +456,11 @@ def run_stage3_boustrophedon(rows_info, config, auto_send=False):
             p1_m, p2_m = r["end_m"].copy(), r["start_m"].copy()
             p1_uv, p2_uv = r["end_uv"].astype(int), r["start_uv"].astype(int)
 
-        waypoints_m.append(np.append(p1_m, INSPECTION_ALTITUDE_M))
+        waypoints_m.append(np.append(p1_m, alt_m))
         waypoints_uv.append(p1_uv)
         segment_types.append("scan")
 
-        waypoints_m.append(np.append(p2_m, INSPECTION_ALTITUDE_M))
+        waypoints_m.append(np.append(p2_m, alt_m))
         waypoints_uv.append(p2_uv)
 
         if idx < len(rows_info) - 1:
@@ -436,7 +468,7 @@ def run_stage3_boustrophedon(rows_info, config, auto_send=False):
 
     wp_array = np.array(waypoints_m)
     np.savetxt("pv_boustrophedon_waypoints.csv", wp_array, delimiter=",", header="X_m,Y_m,Z_m", comments="")
-    print(f"[Stage 3] 依起點 '{start_corner}' 生成 {len(wp_array)} 個貼邊航點，已儲存至 pv_boustrophedon_waypoints.csv")
+    print(f"[Stage 3] 依起點 '{start_desc}'、高度 {alt_m:.1f}m 生成 {len(wp_array)} 個貼邊航點，已儲存至 pv_boustrophedon_waypoints.csv")
 
     if auto_send:
         wp_payload = json.dumps({"waypoints": wp_array.tolist()}).encode("utf-8")
@@ -448,6 +480,7 @@ def run_stage3_boustrophedon(rows_info, config, auto_send=False):
         print(f"[Stage 3] 已將 {len(wp_array)} 個航點透過 UDP 傳送至地面站 {GCS_IP}:{GCS_WP_PORT}")
 
     return waypoints_uv, wp_array, segment_types
+
 
 # ==========================================
 # 主程式執行與視覺化（跨解析度自適應縮放）
