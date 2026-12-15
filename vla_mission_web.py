@@ -404,16 +404,6 @@ class GroundStationBackend:
             with open(out_img, "wb") as f:
                 f.write(base64.b64decode(resp["vis_png_b64"]))
 
-            # ====== 加在這裡（緊接在寫入 vla_waypoint_result.png 之後） ======
-            if resp.get("aerial_png_b64"):
-                cropped_aerial_path = "vla_aerial_cropped.png"
-                with open(cropped_aerial_path, "wb") as f:
-                    f.write(base64.b64decode(resp["aerial_png_b64"]))
-                with self.lock:
-                    self.aerial_img_path = cropped_aerial_path
-                    self.aerial_version += 1
-            # ===============================================================
-
             rows_est = max(1, len(enu_wps) // 2)
             with self.lock:
                 self.ready_enu_waypoints = enu_wps
