@@ -25,7 +25,7 @@ plt.rcParams['axes.unicode_minus'] = False
 # 0. 全域參數與任務指令設定
 # ==========================================
 MODEL_ID = "HuggingFaceTB/SmolVLM2-256M-Video-Instruct"
-IMAGE_PATH = "PV_panel.jpg"
+IMAGE_PATH = "PV_panel.png"
 IMG_WIDTH_M = 45.0
 IMG_HEIGHT_M = 19.0
 INSPECTION_ALTITUDE_M = 7.0

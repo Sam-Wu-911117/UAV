@@ -1,10 +1,11 @@
 {
   "target": "solar_panel_array",
   "pattern": "boustrophedon",
-  "inspection_start": "lower_right",
-  "inspection_end": "upper_left",
+  "inspection_start": "upper_left",
   "avoid_zones": [
     "obstacles"
   ],
-  "row_orientation": "auto"
+  "row_orientation": "auto",
+  "inspection_end": "lower_right",
+  "altitude_m": 7.0
 }
