@@ -40,17 +40,21 @@ def handle_client(conn):
 
         planner.INSPECTION_ALTITUDE_M = alt_m
         cfg = planner.run_stage1_vlm(in_path, instruction)
-        img, _, rows_info = planner.run_stage2_geometry(in_path)
+        img, _, rows_info, crop_box = planner.run_stage2_geometry(in_path)
         waypoints_uv, _, seg_types = planner.run_stage3_boustrophedon(rows_info, cfg, auto_send=False)
 
-        # 繪製機載端預覽軌跡圖並編碼回傳
-        vis = planner.draw_waypoint_visualization(img, waypoints_uv, seg_types, rows_info)
+        # 裁切空拍圖與高對比粗線條結果圖
+        x1, y1, x2, y2 = crop_box
+        cropped_aerial = img[y1:y2, x1:x2]
+        vis = planner.draw_waypoint_visualization(img, waypoints_uv, seg_types, crop_box=crop_box)
 
-        _, enc_png = cv2.imencode(".png", vis)
+        _, enc_aerial = cv2.imencode(".png", cropped_aerial)
+        _, enc_vis = cv2.imencode(".png", vis)
         resp = {
             "status": "ok",
             "waypoints_uv": [pt.tolist() for pt in waypoints_uv],
-            "vis_png_b64": base64.b64encode(enc_png.tobytes()).decode("utf-8"),
+            "aerial_png_b64": base64.b64encode(enc_aerial.tobytes()).decode("utf-8"),
+            "vis_png_b64": base64.b64encode(enc_vis.tobytes()).decode("utf-8"),
         }
         payload = json.dumps(resp).encode("utf-8")
         conn.sendall(struct.pack("!I", len(payload)) + payload)

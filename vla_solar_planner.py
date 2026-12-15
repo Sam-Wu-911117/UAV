@@ -175,7 +175,6 @@ def run_stage2_geometry(image_path):
     img_area = img_h * img_w
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
-    # 1. CLIPSeg 正負文字提示競爭分割（自動排除樹林、空白屋頂與建築雜物）
     print(f"[Stage 2] 執行 CLIPSeg 零樣本語意分割（原圖尺寸: {img_w}x{img_h}）...")
     clipseg_id = "CIDAS/clipseg-rd64-refined"
     seg_processor = CLIPSegProcessor.from_pretrained(clipseg_id)
@@ -209,14 +208,25 @@ def run_stage2_geometry(image_path):
     neg_map = cv2.resize(np.max(probs[1:], axis=0), (img_w, img_h), interpolation=cv2.INTER_LINEAR)
     print(f"[Stage 2] 太陽能板最高語意分數: {pos_map.max():.3f} | 負向最高分數: {neg_map.max():.3f}")
 
-    combined_mask = ((pos_map > neg_map) & (pos_map > 0.38)).astype(np.uint8) * 255
-    if np.sum(combined_mask > 0) < img_area * 0.01:
-        rel_thresh = max(0.15, float(np.percentile(pos_map, 80)))
-        combined_mask = ((pos_map > neg_map) & (pos_map >= rel_thresh)).astype(np.uint8) * 255
+    # 1. CLIPSeg 粗遮罩 ＋ Otsu 亮度分離（排除深色混凝土屋頂）＋ 大核開運算（濾除細白邊線）
+    rough_mask = (pos_map > neg_map) & (pos_map > 0.30)
+    if np.sum(rough_mask) < img_area * 0.01:
+        rel_thresh = max(0.12, float(np.percentile(pos_map, 78)))
+        rough_mask = (pos_map > neg_map) & (pos_map >= rel_thresh)
+
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    if np.sum(rough_mask) > 100:
+        otsu_thresh, _ = cv2.threshold(gray[rough_mask], 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        combined_mask = (rough_mask & (gray >= otsu_thresh)).astype(np.uint8) * 255
+    else:
+        combined_mask = rough_mask.astype(np.uint8) * 255
+
+    if np.sum(combined_mask > 0) < img_area * 0.008:
+        combined_mask = rough_mask.astype(np.uint8) * 255
 
     scale = max(img_w, img_h) / 1000.0
-    k_open = max(3, int(5 * scale) | 1)
-    k_close = max(3, int(5 * scale) | 1)
+    k_open = max(7, int(11 * scale) | 1)
+    k_close = max(5, int(7 * scale) | 1)
     combined_mask = cv2.morphologyEx(combined_mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_open, k_open)))
     combined_mask = cv2.morphologyEx(combined_mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_close, k_close)))
 
@@ -226,12 +236,11 @@ def run_stage2_geometry(image_path):
     all_pts_uv = np.fliplr(all_pts_vu).astype(np.float32)
 
     # 2. 遮罩內 Sobel 梯度方向加權直方圖：解算候選主軸角
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
     mag = cv2.magnitude(gx, gy)
 
-    k_erode = max(5, int(15 * scale) | 1)
+    k_erode = max(5, int(13 * scale) | 1)
     inner_mask = cv2.erode(combined_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_erode, k_erode)))
     valid = inner_mask > 0
     if np.sum(valid) < 100:
@@ -257,7 +266,7 @@ def run_stage2_geometry(image_path):
     near = np.abs(angles - peak_center) <= 6.0
     cand_angle = float(np.average(angles[near], weights=w_s[near])) if np.any(near) else peak_center
 
-    # 2.5 正交排向校驗 ＋ 擷取 1D 亮度剖面（避免 90° 錯位）
+    # 2.5 正交排向校驗 ＋ 擷取 1D 亮度剖面
     perp_angle = cand_angle - 90.0 if cand_angle > 0 else cand_angle + 90.0
     gray_f = gray.astype(np.float32)
     center = (img_w / 2.0, img_h / 2.0)
@@ -291,7 +300,7 @@ def run_stage2_geometry(image_path):
     if dir_perp[0] + dir_perp[1] < 0:
         dir_perp = -dir_perp
 
-    # 3. 1D FFT 自適應排距 ＋ 1D 亮度峰值鎖定（排除屋頂雜訊峰）
+    # 3. 1D FFT 自適應排距 ＋ 高門檻 1D 亮度峰值鎖定
     proj_perp = all_pts_uv @ dir_perp
     proj_para_all = all_pts_uv @ dir_para
     min_perp, max_perp = float(np.min(proj_perp)), float(np.max(proj_perp))
@@ -338,21 +347,13 @@ def run_stage2_geometry(image_path):
     kernel = np.ones(k_smooth, dtype=np.float32) / k_smooth
     smooth_prof = np.convolve(profile, kernel, mode="same")
 
-    # 過濾掉屋頂邊緣低像素量與低亮度的假峰值
-    min_bin_count = max(25, int(np.max(bin_counts) * 0.12))
-    valid_bins = bin_counts >= min_bin_count
-    if np.any(valid_bins):
-        v_prof = smooth_prof[valid_bins]
-        prof_thresh = float(np.min(v_prof) + 0.25 * (np.max(v_prof) - np.min(v_prof)))
-    else:
-        prof_thresh = 0.0
-
+    # 提高像素量門檻（須達最大排像素量的 30% 以上），徹底剔除邊緣殘留雜訊
+    min_bin_count = max(30, int(np.max(bin_counts) * 0.30))
     is_peak = np.zeros(n_bins, dtype=bool)
     is_peak[1:-1] = (
         (smooth_prof[1:-1] >= smooth_prof[:-2])
         & (smooth_prof[1:-1] > smooth_prof[2:])
         & (bin_counts[1:-1] >= min_bin_count)
-        & (smooth_prof[1:-1] >= prof_thresh)
     )
     cand_peaks = np.where(is_peak)[0]
     cand_peaks = cand_peaks[np.argsort(smooth_prof[cand_peaks])[::-1]]
@@ -370,7 +371,7 @@ def run_stage2_geometry(image_path):
         p_vals = list(np.arange(min_perp + step_px * 0.5, max_perp, step_px))
 
     max_gap_px = max(15.0, para_span * 0.18)
-    min_row_len_px = max(16.0, para_span * 0.10)
+    min_row_len_px = max(20.0, para_span * 0.12)
 
     rows_info = []
     for p_val in p_vals:
@@ -386,12 +387,6 @@ def run_stage2_geometry(image_path):
         gap_indices = np.where(np.diff(sorted_proj) > max_gap_px)[0] + 1
         segments = np.split(sorted_pts, gap_indices)
         best_seg = max(segments, key=len)
-
-        # 驗證該排線段確實落在高信心太陽能板區域上，排除屋頂邊緣雜訊
-        seg_uv_int = best_seg.astype(int)
-        seg_pos_score = float(np.mean(pos_map[seg_uv_int[:, 1], seg_uv_int[:, 0]]))
-        if seg_pos_score < 0.42:
-            continue
 
         center_uv = np.mean(best_seg, axis=0)
         rel_proj = (best_seg - center_uv) @ dir_para
@@ -411,10 +406,21 @@ def run_stage2_geometry(image_path):
             "end_m": pixel_to_metric(end_uv, img_w, img_h)
         })
 
-    theta_deg = np.degrees(np.arctan2(-dir_para[1], dir_para[0]))
-    print(f"[Stage 2] CLIPSeg＋掃描線完成：{len(rows_info)} 條巡檢線 | 主軸角: {theta_deg:.1f}° (候選: {cand_angle:.1f}°)")
-    return img, combined_mask, rows_info
+    # 計算太陽能板陣列緊密裁切框 (x1, y1, x2, y2)，供上下兩張預覽圖放大顯示
+    if rows_info:
+        all_end_pts = np.vstack([r["start_uv"] for r in rows_info] + [r["end_uv"] for r in rows_info])
+        pad = int(max(35, step_px * 0.95))
+        x1 = max(0, int(np.min(all_end_pts[:, 0])) - pad)
+        y1 = max(0, int(np.min(all_end_pts[:, 1])) - pad)
+        x2 = min(img_w, int(np.max(all_end_pts[:, 0])) + pad)
+        y2 = min(img_h, int(np.max(all_end_pts[:, 1])) + pad)
+        crop_box = (x1, y1, x2, y2)
+    else:
+        crop_box = (0, 0, img_w, img_h)
 
+    theta_deg = np.degrees(np.arctan2(-dir_para[1], dir_para[0]))
+    print(f"[Stage 2] 完成：{len(rows_info)} 條巡檢線 | 主軸角: {theta_deg:.1f}° | 裁切框: {crop_box}")
+    return img, combined_mask, rows_info, crop_box
 
 # ==========================================
 # Stage 3: 類牛耕法（固定左上角起點＋動態高度）
