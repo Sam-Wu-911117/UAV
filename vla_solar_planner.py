@@ -16,18 +16,26 @@ import ast
 import socket
 
 GCS_IP = "127.0.0.1"
-GCS_WP_PORT = 5007
+GCS_WP_PORT = 8080
 
 plt.rcParams['font.sans-serif'] = ['Microsoft JhengHei', 'SimHei', 'Arial']
 plt.rcParams['axes.unicode_minus'] = False
 
 MODEL_ID = "HuggingFaceTB/SmolVLM2-256M-Video-Instruct"
-IMAGE_PATH = "PV_panel.jpg"
+IMAGE_PATH = "PV_panel.png"
 IMG_WIDTH_M = 45.0
 IMG_HEIGHT_M = 19.0
 INSPECTION_ALTITUDE_M = 7.0
 USER_INSTRUCTION = "規劃巡檢路線高度為7m，類牛耕法，從左上角開始。"
 
+# 整排避讓靈敏度（單排飛行廊道內樹木覆蓋率 >= 此值即整排跳過）
+TREE_COVER_THRESH = 0.06
+# 換排端點避樹靈敏度（端點周圍樹木比例 >= 此值即往內縮）
+END_TREE_THRESH = 0.02
+# 端點離開樹木後額外往內縮的安全倍率（以平均太陽能板寬度為基準）
+END_PULL_MARGIN_RATIO = 0.45
+# 每一排兩端固定內縮比例（佔該排總長度，例如 0.08 代表兩端各少飛 8%，不飛到最底）
+ROW_END_INSET_RATIO = 0.08
 
 def pixel_to_metric(pt_uv, w, h):
     u, v = pt_uv
@@ -110,8 +118,16 @@ JSON:"""
     return config
 
 
+def _has_tree_near_point(tree_mask, pt_uv, radius_px, thresh=END_TREE_THRESH):
+    img_h, img_w = tree_mask.shape
+    x, y = int(round(pt_uv[0])), int(round(pt_uv[1]))
+    x1, x2 = max(0, x - radius_px), min(img_w, x + radius_px + 1)
+    y1, y2 = max(0, y - radius_px), min(img_h, y + radius_px + 1)
+    if x2 <= x1 or y2 <= y1:
+        return False
+    return float(np.mean(tree_mask[y1:y2, x1:x2])) >= thresh
 # ==========================================
-# Stage 2: CLIPSeg ＋ Otsu 去屋頂 ＋ 輪廓長軸直接擷取每排太陽能板（零翻轉、不裁切）
+# Stage 2: CLIPSeg ＋ Otsu 去屋頂 ＋ 輪廓長軸擷取 ＋ 智慧避樹濾除
 # ==========================================
 def run_stage2_geometry(image_path):
     img = cv2.imread(image_path)
@@ -141,7 +157,13 @@ def run_stage2_geometry(image_path):
     probs = torch.sigmoid(logits).cpu().numpy()
 
     pos_map = cv2.resize(probs[0], (img_w, img_h), interpolation=cv2.INTER_LINEAR)
+    tree_map = cv2.resize(probs[1], (img_w, img_h), interpolation=cv2.INTER_LINEAR)
     neg_map = cv2.resize(np.max(probs[1:], axis=0), (img_w, img_h), interpolation=cv2.INTER_LINEAR)
+
+    # 建立樹木遮罩（結合 CLIPSeg 樹木機率圖與 HSV 綠色植栽特徵）
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    green_hsv = (hsv[:, :, 0] >= 25) & (hsv[:, :, 0] <= 95) & (hsv[:, :, 1] >= 40) & (hsv[:, :, 2] >= 30)
+    tree_mask = (tree_map > 0.30) | ((tree_map > 0.18) & green_hsv)
 
     # 1. CLIPSeg 粗遮罩 ＋ Otsu 去除深色屋頂 ＋ 開運算去除細白屋頂邊線
     rough_mask = (pos_map > neg_map) & (pos_map > 0.28)
@@ -179,7 +201,6 @@ def run_stage2_geometry(image_path):
         if short_side < 5:
             continue
 
-        # 取得長軸方向向量（統一指向右半平面 dx >= 0）
         box = cv2.boxPoints(rect)
         e1 = box[1] - box[0]
         e2 = box[2] - box[1]
@@ -196,16 +217,13 @@ def run_stage2_geometry(image_path):
         })
         blob_widths.append(short_side)
 
-        # 長寬比 >= 1.6 的長條太陽能板參與主軸投票（權重為面積）
         if long_side / short_side >= 1.6:
             angle_vectors.append((long_vec, area))
 
     if not valid_blobs:
         raise ValueError("[Stage 2 錯誤] 未偵測到太陽能板輪廓。")
 
-    # 計算加權平均長軸方向 dir_para
     if angle_vectors:
-        # 使用倍角法平均，避免正負 90 度邊界抵消
         sin2 = sum(w * np.sin(2.0 * np.arctan2(v[1], v[0])) for v, w in angle_vectors)
         cos2 = sum(w * np.cos(2.0 * np.arctan2(v[1], v[0])) for v, w in angle_vectors)
         mean_rad = 0.5 * np.arctan2(sin2, cos2)
@@ -216,12 +234,11 @@ def run_stage2_geometry(image_path):
     if dir_para[0] < 0:
         dir_para = -dir_para
 
-    # 垂直方向 dir_perp（由左上往右下遞增）
     dir_perp = np.array([-dir_para[1], dir_para[0]], dtype=np.float32)
     if dir_perp[0] + dir_perp[1] < 0:
         dir_perp = -dir_perp
 
-    # 3. 依每塊輪廓在垂直軸上的投影中心進行同排合併（解決單排被陰影切斷的問題）
+    # 3. 依每塊輪廓在垂直軸上的投影中心進行同排合併
     median_w = float(np.median(blob_widths))
     merge_tol = max(12.0, median_w * 0.65)
 
@@ -231,7 +248,6 @@ def run_stage2_geometry(image_path):
     valid_blobs.sort(key=lambda b: b["perp_c"])
     groups = []
     for b in valid_blobs:
-        # 濾除過細的屋頂邊線雜訊
         if b["short_side"] < median_w * 0.35:
             continue
         if not groups or abs(b["perp_c"] - groups[-1]["perp_c"]) > merge_tol:
@@ -241,18 +257,71 @@ def run_stage2_geometry(image_path):
             all_g_pts = np.vstack(groups[-1]["pts_list"])
             groups[-1]["perp_c"] = float(np.mean(all_g_pts @ dir_perp))
 
-    # 4. 為每一排產生精準中心線起終點
+    # 4. 為每一排產生中心線起終點：換排處有樹先往內縮，整排被遮擋則跳過
     rows_info = []
+    skipped_tree_rows = 0
+    corridor_w = max(10, int(median_w * 1.3))
+    end_check_radius = max(14, int(median_w * 0.9))
+    step_px = max(4.0, median_w * 0.2)
+    extra_margin = median_w * END_PULL_MARGIN_RATIO
+
     for g in groups:
         pts = np.vstack(g["pts_list"])
         center_uv = np.mean(pts, axis=0)
         rel_para = (pts - center_uv) @ dir_para
         r_min, r_max = np.percentile(rel_para, [1, 99])
+        row_len = r_max - r_min
+        if row_len < median_w * 1.2:
+            continue
+
+        # 每一排兩端固定往內縮，不飛到底
+        inset = row_len * ROW_END_INSET_RATIO
+        r_min += inset
+        r_max -= inset
+
+        # 左端（換排處）有樹則往內縮
+        pulled_start = False
+        while (r_max - r_min) >= median_w * 1.2:
+            pt = center_uv + r_min * dir_para
+            if _has_tree_near_point(tree_mask, pt, end_check_radius, END_TREE_THRESH):
+                r_min += step_px
+                pulled_start = True
+            else:
+                break
+        if pulled_start:
+            r_min += extra_margin
+
+        # 右端（換排處）有樹則往內縮
+        pulled_end = False
+        while (r_max - r_min) >= median_w * 1.2:
+            pt = center_uv + r_max * dir_para
+            if _has_tree_near_point(tree_mask, pt, end_check_radius, END_TREE_THRESH):
+                r_max -= step_px
+                pulled_end = True
+            else:
+                break
+        if pulled_end:
+            r_max -= extra_margin
+
+        # 內縮後若剩餘長度過短，直接跳過此排
         if (r_max - r_min) < median_w * 1.2:
+            skipped_tree_rows += 1
             continue
 
         start_uv = (center_uv + r_min * dir_para).astype(int)
         end_uv = (center_uv + r_max * dir_para).astype(int)
+
+        # 檢查內縮後整排飛行廊道內的樹木覆蓋比例
+        row_mask = np.zeros((img_h, img_w), dtype=np.uint8)
+        cv2.line(row_mask, tuple(start_uv), tuple(end_uv), 255, corridor_w)
+        row_pixels = row_mask > 0
+        tree_ratio = float(np.sum(tree_mask & row_pixels)) / max(1, int(np.sum(row_pixels)))
+
+        if tree_ratio >= TREE_COVER_THRESH:
+            skipped_tree_rows += 1
+            print(f"[Stage 2] 偵測到樹木遮擋（覆蓋率 {tree_ratio * 100:.1f}%），智慧跳過此排不畫路線")
+            continue
+
         rows_info.append({
             "perp_order": g["perp_c"],
             "start_uv": start_uv,
@@ -262,7 +331,7 @@ def run_stage2_geometry(image_path):
         })
 
     theta_deg = np.degrees(np.arctan2(-dir_para[1], dir_para[0]))
-    print(f"[Stage 2] 輪廓長軸法完成：{len(rows_info)} 排太陽能板 | 主軸角: {theta_deg:.1f}° | 平均板寬: {median_w:.1f} px")
+    print(f"[Stage 2] 完成：保留 {len(rows_info)} 排（已避開 {skipped_tree_rows} 排有樹區域）| 主軸角: {theta_deg:.1f}°")
     return img, combined_mask, rows_info
 
 
@@ -312,14 +381,13 @@ def run_stage3_boustrophedon(rows_info, config, auto_send=False, home_uv=None, a
 
 
 # ==========================================
-# 高對比粗線條繪圖（完整原圖不裁切、無任何數字與文字）
+# 高對比粗線條繪圖（純路線箭頭，無任何點、數字與文字）
 # ==========================================
 def draw_waypoint_visualization(img, waypoints_uv, segment_types):
     img_h, img_w, _ = img.shape
     scale = max(img_w, img_h) / 1000.0
     line_w = max(7, int(8 * scale))
     turn_w = max(4, int(5 * scale))
-    dot_r = max(8, int(9 * scale))
 
     vis = img.copy()
 
@@ -332,16 +400,6 @@ def draw_waypoint_visualization(img, waypoints_uv, segment_types):
         else:
             cv2.line(vis, p1, p2, (0, 0, 0), turn_w + 5, cv2.LINE_AA)
             cv2.line(vis, p1, p2, (255, 220, 0), turn_w, cv2.LINE_AA)
-
-    for pt in waypoints_uv:
-        cv2.circle(vis, tuple(pt), dot_r + 3, (0, 0, 0), -1, cv2.LINE_AA)
-        cv2.circle(vis, tuple(pt), dot_r, (0, 230, 80), -1, cv2.LINE_AA)
-
-    cv2.circle(vis, tuple(waypoints_uv[0]), dot_r + 6, (0, 0, 0), -1, cv2.LINE_AA)
-    cv2.circle(vis, tuple(waypoints_uv[0]), dot_r + 3, (0, 255, 0), -1, cv2.LINE_AA)
-
-    cv2.circle(vis, tuple(waypoints_uv[-1]), dot_r + 6, (0, 0, 0), -1, cv2.LINE_AA)
-    cv2.circle(vis, tuple(waypoints_uv[-1]), dot_r + 3, (0, 0, 255), -1, cv2.LINE_AA)
 
     return vis
 
