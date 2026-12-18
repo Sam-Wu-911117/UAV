@@ -53,10 +53,10 @@ def pixels_to_enu_from_pose(waypoints_uv, center_uv, scale_m_per_px, inspect_alt
 
 
 def resolve_default_image_path():
-    for candidate in ("PV_panel.png", "PV_panel.jpg"):
+    for candidate in ("PV_panel_resized.jpg", "PV_panel.png", "PV_panel.jpg"):
         if os.path.exists(candidate):
             return candidate
-    return "PV_panel.png"
+    return "PV_panel_resized.jpg"
 
 
 # ==========================================
@@ -247,7 +247,7 @@ class GroundStationBackend:
 
 
 # ==========================================
-# 3. 一般使用者網頁介面
+# 3. 一般使用者網頁介面（淺色主題）
 # ==========================================
 HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="zh-Hant">
@@ -257,16 +257,17 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <title>太陽能板無人機智慧巡檢系統</title>
 <style>
   :root {
-    --bg: #0f172a;
-    --panel: #1e293b;
-    --card: #162032;
-    --border: #334155;
-    --text: #f1f5f9;
-    --muted: #94a3b8;
-    --accent: #38bdf8;
-    --green: #22c55e;
-    --amber: #f59e0b;
-    --red: #ef4444;
+    --bg: #f1f5f9;
+    --panel: #ffffff;
+    --card: #f8fafc;
+    --border: #cbd5e1;
+    --text: #0f172a;
+    --muted: #475569;
+    --accent: #0284c7;
+    --green: #15803d;
+    --amber: #b45309;
+    --red: #dc2626;
+    --shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
@@ -282,25 +283,27 @@ HTML_PAGE = r"""<!DOCTYPE html>
     display: flex; align-items: center; justify-content: space-between;
     background: var(--panel); border: 1px solid var(--border);
     border-radius: 10px; padding: 0 16px; gap: 12px;
+    box-shadow: var(--shadow);
   }
   .brand { display: flex; align-items: center; gap: 12px; flex-shrink: 0; }
-  .brand-title { font-size: 16px; font-weight: 800; }
+  .brand-title { font-size: 16px; font-weight: 800; color: var(--text); }
   .conn-pill {
     font-size: 13px; font-weight: 700; padding: 4px 10px;
-    border-radius: 999px; background: #0f172a; border: 1px solid var(--border);
+    border-radius: 999px; background: #f8fafc; border: 1px solid var(--border);
   }
-  .conn-ok { color: var(--green); border-color: rgba(34,197,94,0.45); }
-  .conn-warn { color: var(--amber); border-color: rgba(245,158,11,0.45); }
-  .conn-err { color: var(--red); border-color: rgba(239,68,68,0.45); }
+  .conn-ok { color: var(--green); background: #f0fdf4; border-color: rgba(21,128,61,0.35); }
+  .conn-warn { color: var(--amber); background: #fffbeb; border-color: rgba(180,83,9,0.35); }
+  .conn-err { color: var(--red); background: #fef2f2; border-color: rgba(220,38,38,0.35); }
 
   .app { display: grid; grid-template-columns: 375px 1fr; gap: 10px; min-height: 0; }
   .sidebar {
     display: flex; flex-direction: column; gap: 10px;
     background: var(--panel); border: 1px solid var(--border);
     border-radius: 10px; padding: 12px; overflow: hidden;
+    box-shadow: var(--shadow);
   }
   .card {
-    background: var(--card); border: 1px solid var(--border);
+    background: var(--card); border: 1px solid #e2e8f0;
     border-radius: 8px; padding: 12px;
   }
   .card-title { font-size: 13.5px; font-weight: 700; color: var(--accent); margin-bottom: 10px; }
@@ -310,50 +313,51 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
   button {
     cursor: pointer; border: 1px solid var(--border); border-radius: 7px;
-    background: #273449; color: var(--text); font-family: inherit;
+    background: #f1f5f9; color: var(--text); font-family: inherit;
     font-size: 14px; font-weight: 600; padding: 7px 12px;
-    transition: background 0.15s, transform 0.05s;
+    transition: background 0.15s, border-color 0.15s, transform 0.05s;
   }
-  button:hover:not(:disabled) { background: #334561; }
+  button:hover:not(:disabled) { background: #e2e8f0; }
   button:active:not(:disabled) { transform: scale(0.98); }
   button:disabled { opacity: 0.45; cursor: not-allowed; }
-  .btn-mini { padding: 3px 8px; font-size: 12px; }
+  .btn-mini { padding: 3px 8px; font-size: 12px; background: #ffffff; }
 
   .btn-voice {
     width: 100%; padding: 18px 12px; font-size: 18px; font-weight: 800;
-    background: #0284c7; border-color: #38bdf8;
+    background: #0284c7; border-color: #0369a1; color: #ffffff;
   }
   .btn-voice:hover:not(:disabled) { background: #0369a1; }
 
   .btn-rtl {
     width: 100%; padding: 12px; font-size: 15px; font-weight: 700;
-    background: rgba(239,68,68,0.14); border-color: rgba(239,68,68,0.55); color: #fca5a5;
+    background: #fef2f2; border-color: #fca5a5; color: #b91c1c;
   }
-  .btn-rtl:hover:not(:disabled) { background: #dc2626; color: #fff; border-color: #f87171; }
-  .btn-rtl.active-flight { background: #dc2626; color: #fff; border-color: #fca5a5; }
+  .btn-rtl:hover:not(:disabled) { background: #dc2626; color: #ffffff; border-color: #b91c1c; }
+  .btn-rtl.active-flight { background: #dc2626; color: #ffffff; border-color: #991b1b; }
 
   .main-area { display: grid; grid-template-rows: 1fr 1fr; gap: 10px; min-width: 0; min-height: 0; }
   .pane {
     display: flex; flex-direction: column;
     background: var(--panel); border: 1px solid var(--border);
     border-radius: 10px; overflow: hidden; min-width: 0; min-height: 0;
+    box-shadow: var(--shadow);
   }
   .pane-header {
     display: flex; align-items: center; justify-content: space-between;
-    padding: 6px 12px; background: #162032; border-bottom: 1px solid var(--border);
-    font-size: 13px; font-weight: 700; color: #e2e8f0; flex-shrink: 0; gap: 8px;
+    padding: 6px 12px; background: #f8fafc; border-bottom: 1px solid #e2e8f0;
+    font-size: 13px; font-weight: 700; color: #1e293b; flex-shrink: 0; gap: 8px;
   }
   .pane-body {
-    flex: 1; position: relative; background: #0b1120;
+    flex: 1; position: relative; background: #eef2f6;
     overflow: hidden; display: flex; align-items: center; justify-content: center;
   }
 
-  .placeholder { color: #94a3b8; font-size: 16px; font-weight: 700; text-align: center; padding: 16px; }
-  .placeholder.receiving { color: #4ade80; }
+  .placeholder { color: #64748b; font-size: 16px; font-weight: 700; text-align: center; padding: 16px; }
+  .placeholder.receiving { color: #15803d; }
   #aerialImg { width: 100%; height: 100%; object-fit: contain; display: none; }
 
   .zoom-controls { display: flex; align-items: center; gap: 6px; }
-  .zoom-badge { font-size: 13px; color: var(--accent); min-width: 44px; text-align: right; }
+  .zoom-badge { font-size: 13px; font-weight: 700; color: var(--accent); min-width: 44px; text-align: right; }
   #resultViewport {
     width: 100%; height: 100%; position: relative; overflow: hidden;
     cursor: grab; user-select: none; display: flex; align-items: center; justify-content: center;

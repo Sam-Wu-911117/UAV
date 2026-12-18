@@ -22,7 +22,7 @@ plt.rcParams['font.sans-serif'] = ['Microsoft JhengHei', 'SimHei', 'Arial']
 plt.rcParams['axes.unicode_minus'] = False
 
 MODEL_ID = "HuggingFaceTB/SmolVLM2-256M-Video-Instruct"
-IMAGE_PATH = "PV_panel.png"
+IMAGE_PATH = "PV_panel_lowlight_resized.jpg"
 IMG_WIDTH_M = 45.0
 IMG_HEIGHT_M = 19.0
 INSPECTION_ALTITUDE_M = 7.0
